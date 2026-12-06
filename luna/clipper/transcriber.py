@@ -407,6 +407,10 @@ else:
     _CUDA_RUNTIME_LIBS = ("libcublas.so.12", "libcudnn_ops.so.9")
 
 
+# Handles from os.add_dll_directory; the directory leaves the search path once its handle is freed.
+_DLL_DIR_HANDLES: List[object] = []
+
+
 def _preload_pip_cuda_libs() -> None:
     """Load cuBLAS/cuDNN from the nvidia-*-cu12 wheels, if installed, so CTranslate2 finds them.
 
@@ -423,6 +427,9 @@ def _preload_pip_cuda_libs() -> None:
             continue
         for base in list(getattr(module, "__path__", [])):
             libdir = os.path.join(base, "bin" if os.name == "nt" else "lib")
+            if os.name == "nt" and os.path.isdir(libdir):
+                # Lets each DLL find its siblings, which glob order may not have loaded yet.
+                _DLL_DIR_HANDLES.append(os.add_dll_directory(libdir))
             pattern = "*.dll" if os.name == "nt" else "lib*.so*"
             for lib in sorted(glob.glob(os.path.join(libdir, pattern))):
                 try:
@@ -1669,10 +1676,11 @@ def _transcribe_local_elevenlabs(
 # four-hour file needs over 10 GB of RAM. Ten-minute windows keep memory flat.
 WHISPER_CHUNK_SECONDS = 600
 
+# Job errors are cut at 240 characters, so the hint names only this OS's interpreter path.
+_VENV_PYTHON = ".venv\\Scripts\\python.exe" if os.name == "nt" else ".venv/bin/python"
 WHISPER_INSTALL_HINT = (
-    "Install local Whisper inside Luna's .venv, then restart Luna:\n"
-    "    uv pip install --python .venv/bin/python -r requirements-whisper.txt\n"
-    "(Windows: --python .venv\\Scripts\\python.exe)"
+    f"To use local Whisper, run: uv pip install --python {_VENV_PYTHON} "
+    "-r requirements-whisper.txt, then restart Luna."
 )
 
 
@@ -1704,11 +1712,10 @@ def speech_to_text_unavailable_reason() -> Optional[str]:
         return None
     if provider == "auto":
         return (
-            "This video has no YouTube captions, and no speech-to-text provider is set up. "
-            "Add a Groq, ElevenLabs or Gemini key in Settings > AI Providers, or use local Whisper. "
-            + WHISPER_INSTALL_HINT
+            "No YouTube captions and no speech-to-text set up. "
+            "Add a Groq, ElevenLabs or Gemini key in Settings. " + WHISPER_INSTALL_HINT
         )
-    return "Local Whisper is selected but faster-whisper is not installed. " + WHISPER_INSTALL_HINT
+    return "Local Whisper is selected but not installed. " + WHISPER_INSTALL_HINT
 
 
 def _whisper_windows(media_path: str) -> Tuple[float, List[Tuple[float, Optional[float]]]]:
@@ -1749,8 +1756,9 @@ def _transcribe_local_whisper(
     device = _resolve_device()
     try:
         return _run_whisper(WhisperModel, media_path, device, language, cancel_event)
-    except RuntimeError as e:
-        # A GPU that passed detection can still fail on first use (driver/library mismatch).
+    except (RuntimeError, ValueError, OSError) as e:
+        # A GPU that passed detection can still fail on first use: a driver or library mismatch,
+        # or ValueError on float16 for older cards such as the GTX 10 series.
         if device != "cuda" or "CANCELLED_BY_USER" in str(e) or local_whisper_device() == "cuda":
             raise
         print(f"[transcribe/local] CUDA failed ({e}), retrying on CPU", flush=True)

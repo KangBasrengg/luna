@@ -211,14 +211,13 @@ def generate_shorts(
                     "No YouTube captions found for this video. Switch Transcription provider in Settings "
                     "to Auto (YouTube Captions First), Local Whisper, or a cloud speech-to-text provider."
                 )
-        has_heatmap = bool(meta_info.get("heatmap"))
-        effective_zero_api = bool(zero_api) or (zero_api is None and llm_provider() == "local")
-        need_audio = (not has_native_subs) or (effective_zero_api and not has_heatmap and dur_meta <= 1800.0)
-        if not has_native_subs:
             # Fail before downloading audio that nothing installed or configured can transcribe.
             unavailable = speech_to_text_unavailable_reason()
             if unavailable:
                 raise RuntimeError(unavailable)
+        has_heatmap = bool(meta_info.get("heatmap"))
+        effective_zero_api = bool(zero_api) or (zero_api is None and llm_provider() == "local")
+        need_audio = (not has_native_subs) or (effective_zero_api and not has_heatmap and dur_meta <= 1800.0)
         if need_audio:
             if on_status:
                 on_status("extracting_audio")
