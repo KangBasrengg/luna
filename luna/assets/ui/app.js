@@ -6285,6 +6285,17 @@ function syncTranscribeUI() {
     hiddenId: 'selectTranscribeProvider', menuId: 'transcribeMenu',
     labelId: 'transcribeTriggerLabel',
   });
+  // The device only matters for providers that can end up running Local Whisper.
+  const provider = (document.getElementById('selectTranscribeProvider')?.value || 'auto').trim().toLowerCase();
+  const deviceRow = document.getElementById('whisperDeviceRow');
+  if (deviceRow) deviceRow.classList.toggle('hidden', provider !== 'auto' && provider !== 'whisper');
+}
+
+function syncWhisperDeviceUI() {
+  syncLogoSelect({
+    hiddenId: 'selectWhisperDevice', menuId: 'whisperDeviceMenu',
+    labelId: 'whisperDeviceTriggerLabel',
+  });
 }
 
 function syncClipLanguageUI() {
@@ -6315,6 +6326,14 @@ function selectTranscribe(value) {
   if (input) input.value = value || '';
   syncTranscribeUI();
   closeMenu('transcribeMenu');
+  syncSettingsDirtyState();
+}
+
+function selectWhisperDevice(value) {
+  const input = document.getElementById('selectWhisperDevice');
+  if (input) input.value = value || 'auto';
+  syncWhisperDeviceUI();
+  closeMenu('whisperDeviceMenu');
   syncSettingsDirtyState();
 }
 
@@ -6408,6 +6427,7 @@ window.addEventListener('resize', () => {
 
 syncLlmProviderUI();
 syncTranscribeUI();
+syncWhisperDeviceUI();
 syncClipLanguageUI();
 
 // While "Custom..." is active, the trigger should mirror what is typed.
@@ -6431,6 +6451,7 @@ function getSettingsSnapshot() {
     storage_dir: (document.getElementById('inputStorage')?.value || '').trim(),
     llm_provider: document.getElementById('selectLlmProvider')?.value || '',
     transcribe_provider: document.getElementById('selectTranscribeProvider')?.value || '',
+    whisper_device: document.getElementById('selectWhisperDevice')?.value || 'auto',
     clip_language: document.getElementById('selectClipLanguage')?.value || 'id',
     openai_base_url: (document.getElementById('inputOpenaiBase')?.value || '').trim(),
     openai_model: (document.getElementById('inputOpenaiModel')?.value || '').trim(),
@@ -6479,6 +6500,7 @@ function revertSettingsToSnapshot() {
       inputStorage: savedSettingsSnapshot.storage_dir,
       selectLlmProvider: savedSettingsSnapshot.llm_provider,
       selectTranscribeProvider: savedSettingsSnapshot.transcribe_provider,
+      selectWhisperDevice: savedSettingsSnapshot.whisper_device,
       selectClipLanguage: savedSettingsSnapshot.clip_language,
       inputOpenaiBase: savedSettingsSnapshot.openai_base_url,
       inputOpenaiModel: savedSettingsSnapshot.openai_model,
@@ -6489,6 +6511,7 @@ function revertSettingsToSnapshot() {
     }
     if (typeof syncLlmProviderUI === 'function') syncLlmProviderUI();
     if (typeof syncTranscribeUI === 'function') syncTranscribeUI();
+    if (typeof syncWhisperDeviceUI === 'function') syncWhisperDeviceUI();
     if (typeof syncClipLanguageUI === 'function') syncClipLanguageUI();
     const hiddenModel = document.getElementById('selectOpenaiModel');
     if (hiddenModel) {
@@ -6578,6 +6601,7 @@ async function loadSettingsData() {
     const openaiFields = {
       selectLlmProvider: data.llm_provider,
       selectTranscribeProvider: data.transcribe_provider,
+      selectWhisperDevice: data.whisper_device || 'auto',
       selectClipLanguage: data.clip_language || 'id',
       inputOpenaiBase: data.openai_base_url,
       inputOpenaiModel: data.openai_model
@@ -6600,6 +6624,7 @@ async function loadSettingsData() {
     // The dropdowns render from their hidden input values.
     if (typeof syncLlmProviderUI === 'function') syncLlmProviderUI();
     if (typeof syncTranscribeUI === 'function') syncTranscribeUI();
+    if (typeof syncWhisperDeviceUI === 'function') syncWhisperDeviceUI();
     if (typeof syncClipLanguageUI === 'function') syncClipLanguageUI();
     // Secrets come back masked, never as the key itself. Show the hint as a
     // placeholder and leave the field empty, so saving cannot overwrite the key.
@@ -6673,6 +6698,7 @@ async function saveSettings() {
     migrate_files: isPathChanged,
     llm_provider: document.getElementById('selectLlmProvider')?.value,
     transcribe_provider: document.getElementById('selectTranscribeProvider')?.value,
+    whisper_device: document.getElementById('selectWhisperDevice')?.value || 'auto',
     clip_language: nextClipLang,
     openai_base_url: document.getElementById('inputOpenaiBase')?.value.trim(),
     openai_model: document.getElementById('inputOpenaiModel')?.value.trim(),

@@ -454,8 +454,17 @@ def _cuda_usable() -> bool:
 
 def _resolve_device() -> str:
     configured = local_whisper_device()
-    if configured != "auto":
-        return configured
+    if configured == "cpu":
+        return "cpu"
+    if configured == "cuda":
+        if not _cuda_usable():
+            raise RuntimeError(
+                "Local Whisper device is set to GPU (CUDA) only, but no usable NVIDIA GPU was found. "
+                "Install the CUDA libraries inside Luna's .venv:\n"
+                "    uv pip install --python .venv/bin/python nvidia-cublas-cu12 \"nvidia-cudnn-cu12==9.*\"\n"
+                "or choose Auto or CPU only in Settings > AI Providers."
+            )
+        return "cuda"
     # faster-whisper runs on CTranslate2, so ask it rather than torch, which Luna does not install.
     return "cuda" if _cuda_usable() else "cpu"
 

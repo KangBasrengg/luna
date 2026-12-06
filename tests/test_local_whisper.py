@@ -95,6 +95,54 @@ class DeviceResolutionTests(unittest.TestCase):
             self.assertEqual(transcriber._resolve_device(), "cpu")
 
 
+class WhisperDeviceSettingTests(unittest.TestCase):
+    def test_cpu_only_never_probes_the_gpu(self):
+        with patch.dict(os.environ, {"LOCAL_WHISPER_DEVICE": "cpu"}), \
+                patch.object(transcriber, "_cuda_usable") as probe:
+            self.assertEqual(transcriber._resolve_device(), "cpu")
+        probe.assert_not_called()
+
+    def test_gpu_only_without_a_usable_gpu_says_how_to_fix_it(self):
+        with patch.dict(os.environ, {"LOCAL_WHISPER_DEVICE": "cuda"}), \
+                patch.object(transcriber, "_cuda_usable", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "nvidia-cublas-cu12"):
+                transcriber._resolve_device()
+
+    def test_gpu_only_does_not_fall_back_to_cpu(self):
+        FakeModel.instances = []
+        fw = types.ModuleType("faster_whisper")
+        fw.WhisperModel = FakeModel
+        with patch.dict(sys.modules, {"faster_whisper": fw}), \
+                patch.dict(os.environ, {"LOCAL_WHISPER_DEVICE": "cuda"}), \
+                patch.object(transcriber, "_cuda_usable", return_value=True), \
+                patch.object(transcriber, "_probe_media_duration", return_value=300.0):
+            with self.assertRaisesRegex(RuntimeError, "libcublas"):
+                transcriber._transcribe_local_whisper("/media/short.m4a")
+        self.assertEqual([m.device for m in FakeModel.instances], ["cuda"])
+
+    def test_unknown_env_value_means_auto(self):
+        from luna.clipper.config import local_whisper_device
+
+        with patch.dict(os.environ, {"LOCAL_WHISPER_DEVICE": "tpu"}):
+            self.assertEqual(local_whisper_device(), "auto")
+
+    def test_settings_api_saves_and_validates_the_device(self):
+        from fastapi.testclient import TestClient
+
+        from luna.app import app
+        from luna.clipper.config import local_whisper_device
+
+        client = TestClient(app)
+        with tempfile.TemporaryDirectory() as tmp, patch("luna.app.BASE_DIR", tmp), patch.dict(os.environ):
+            self.assertEqual(client.post("/api/settings", json={"whisper_device": "cpu"}).status_code, 200)
+            self.assertEqual(local_whisper_device(), "cpu")
+            self.assertEqual(client.get("/api/settings").json()["whisper_device"], "cpu")
+            with open(os.path.join(tmp, ".env"), encoding="utf-8") as f:
+                self.assertIn("LOCAL_WHISPER_DEVICE=cpu", f.read())
+            self.assertEqual(client.post("/api/settings", json={"whisper_device": "tpu"}).status_code, 400)
+            self.assertEqual(local_whisper_device(), "cpu")
+
+
 class ChunkedWhisperTests(unittest.TestCase):
     def setUp(self):
         FakeModel.instances = []

@@ -1983,6 +1983,68 @@
                 </div>
               </div>
 
+              <!-- Local Whisper device: shown while Local Whisper can run (Auto or Local Whisper provider) -->
+              <div class="luna-setting-row" id="whisperDeviceRow">
+                <div class="luna-setting-row-left">
+                  <div class="luna-setting-label-row luna-info-anchor">
+                    <label class="luna-setting-label" for="whisperDeviceTrigger">Local Whisper device</label>
+                    <button type="button" id="whisperDeviceInfoBtn" aria-expanded="false" aria-controls="whisperDeviceInfoPopover"
+                      aria-label="About Local Whisper device"
+                      onclick="toggleOptionInfoPopover('whisperDeviceInfoPopover', 'whisperDeviceInfoBtn', event)"
+                      class="luna-info-btn">
+                      <svg class="w-3.5 h-3.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+                        <circle cx="8" cy="8" r="6.25"></circle>
+                        <path d="M8 7.2v3.6" stroke-linecap="round"></path>
+                        <circle cx="8" cy="4.9" r="0.7" fill="currentColor" stroke="none"></circle>
+                      </svg>
+                    </button>
+                    <div id="whisperDeviceInfoPopover" class="luna-info-popover hidden">
+                      <div class="font-medium text-white mb-1">Local Whisper Device</div>
+                      <p class="text-[11px] text-zinc-400">Auto uses an NVIDIA GPU when its CUDA libraries are installed and falls back to the CPU otherwise. GPU (CUDA) only stops with an error instead of falling back.</p>
+                    </div>
+                  </div>
+                </div>
+                <div class="luna-setting-row-control">
+                  <div class="luna-setting-control-slot">
+                    <div class="luna-setting-control-main">
+                      <div class="relative" id="whisperDeviceMenuWrap">
+                        <input type="hidden" id="selectWhisperDevice" value="auto">
+                        <button type="button" id="whisperDeviceTrigger" onclick="toggleMenu('whisperDeviceTrigger', 'whisperDeviceMenu')"
+                          aria-haspopup="listbox" aria-expanded="false" aria-controls="whisperDeviceMenu"
+                          class="t-input w-full px-3 text-xs text-white text-left cursor-pointer">
+                          <span id="whisperDeviceTriggerLabel" class="font-sans flex-1 min-w-0 truncate">Auto (GPU if available)</span>
+                          <svg class="ml-auto w-3.5 h-3.5 text-zinc-500 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+                        </button>
+
+                        <div id="whisperDeviceMenu" role="listbox" aria-label="Local Whisper device"
+                          class="hidden fixed z-[140] rounded-xl border border-white/[0.08] bg-[#171717] p-1 shadow-[0_16px_36px_rgba(0,0,0,0.75)] max-h-[280px] overflow-y-auto">
+                          <div class="relative z-[2] px-2.5 py-1.5 text-[11px] font-sans text-zinc-500">Device</div>
+
+                          <button type="button" role="option" data-value="auto" data-label="Auto (GPU if available)" onclick="selectWhisperDevice('auto')"
+                            class="settings-menu-item relative z-[2] w-full flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-xs text-zinc-200 transition cursor-pointer">
+                            <span>Auto (GPU if available)</span>
+                            <svg class="select-check ml-auto w-3.5 h-3.5 text-emerald-400 hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+                          </button>
+
+                          <button type="button" role="option" data-value="cpu" data-label="CPU only" onclick="selectWhisperDevice('cpu')"
+                            class="settings-menu-item relative z-[2] w-full flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-xs text-zinc-200 transition cursor-pointer">
+                            <span>CPU only</span>
+                            <svg class="select-check ml-auto w-3.5 h-3.5 text-emerald-400 hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+                          </button>
+
+                          <button type="button" role="option" data-value="cuda" data-label="GPU (CUDA) only" onclick="selectWhisperDevice('cuda')"
+                            class="settings-menu-item relative z-[2] w-full flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-xs text-zinc-200 transition cursor-pointer">
+                            <span>GPU (CUDA) only</span>
+                            <svg class="select-check ml-auto w-3.5 h-3.5 text-emerald-400 hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                    <span class="luna-setting-control-aside" aria-hidden="true"></span>
+                  </div>
+                </div>
+              </div>
+
               <p id="localModeHint" class="luna-setting-note hidden">
                 <span class="luna-setting-note-prefix">Note:</span> Local (No API Key) is active. API keys are optional unless using AI Subtitle Translation in Studio.
               </p>

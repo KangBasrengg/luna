@@ -67,11 +67,13 @@ from .clipper.config import (
     elevenlabs_base_url,
     elevenlabs_stt_model,
     llm_provider,
+    local_whisper_device,
     nav_layout,
     normalize_clip_language,
     normalize_nav_layout,
     normalize_studio_background,
     normalize_ui_theme,
+    normalize_whisper_device,
     openai_base_url,
     openai_model,
     studio_background,
@@ -3627,6 +3629,7 @@ def _mask_key(value: str) -> str:
 class SettingsUpdateRequest(BaseModel):
     llm_provider: Optional[str] = None
     transcribe_provider: Optional[str] = None
+    whisper_device: Optional[str] = None
     clip_language: Optional[str] = None
     studio_background: Optional[str] = None
     nav_layout: Optional[str] = None
@@ -3696,6 +3699,7 @@ async def api_get_settings():
     return {
         "llm_provider": os.getenv("LLM_PROVIDER", "").strip().lower(),
         "transcribe_provider": transcribe_provider(),
+        "whisper_device": local_whisper_device(),
         "clip_language": clip_language(),
         "studio_background": studio_background(),
         "nav_layout": nav_layout(),
@@ -3741,6 +3745,11 @@ async def api_save_settings(req: SettingsUpdateRequest):
         if value not in ("auto", "youtube", "groq", "gemini", "elevenlabs", "whisper"):
             raise HTTPException(status_code=400, detail="Unknown transcription provider")
         updates["LOCAL_TRANSCRIBE_PROVIDER"] = value
+    if req.whisper_device is not None:
+        device = normalize_whisper_device(req.whisper_device)
+        if not device:
+            raise HTTPException(status_code=400, detail="Unknown Local Whisper device; use auto, cpu or cuda")
+        updates["LOCAL_WHISPER_DEVICE"] = device
     if req.clip_language is not None:
         normalized_lang = normalize_clip_language(req.clip_language)
         if not normalized_lang:

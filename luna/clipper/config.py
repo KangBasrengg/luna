@@ -128,8 +128,17 @@ def local_whisper_model() -> str:
     return os.getenv("LOCAL_WHISPER_MODEL", "").strip() or "base"
 
 
+SUPPORTED_WHISPER_DEVICES = ("auto", "cpu", "cuda")
+
+
+def normalize_whisper_device(value: Optional[str]) -> Optional[str]:
+    """Return canonical Local Whisper device ('auto', 'cpu' or 'cuda'), or None when invalid."""
+    raw = str(value or "").strip().lower()
+    return raw if raw in SUPPORTED_WHISPER_DEVICES else None
+
+
 def local_whisper_device() -> str:
-    return os.getenv("LOCAL_WHISPER_DEVICE", "").strip() or "auto"  # auto / cpu / cuda
+    return normalize_whisper_device(os.getenv("LOCAL_WHISPER_DEVICE")) or "auto"
 
 
 def local_output_dir() -> str:
