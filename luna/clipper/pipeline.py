@@ -24,7 +24,7 @@ from .downloader import (
 )
 from .highlights import get_highlights
 from .llm import call_llm
-from .transcriber import fetch_native_transcript_only, transcribe_local
+from .transcriber import fetch_native_transcript_only, speech_to_text_unavailable_reason, transcribe_local
 
 
 FAST_PARTIAL_MIN_DURATION_S = 600.0
@@ -214,6 +214,11 @@ def generate_shorts(
         has_heatmap = bool(meta_info.get("heatmap"))
         effective_zero_api = bool(zero_api) or (zero_api is None and llm_provider() == "local")
         need_audio = (not has_native_subs) or (effective_zero_api and not has_heatmap and dur_meta <= 1800.0)
+        if not has_native_subs:
+            # Fail before downloading audio that nothing installed or configured can transcribe.
+            unavailable = speech_to_text_unavailable_reason()
+            if unavailable:
+                raise RuntimeError(unavailable)
         if need_audio:
             if on_status:
                 on_status("extracting_audio")

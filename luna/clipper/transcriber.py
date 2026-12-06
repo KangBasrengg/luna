@@ -401,19 +401,63 @@ def _load_srt_cache(cache_path: Path) -> Dict:
     return result
 
 
+if os.name == "nt":
+    _CUDA_RUNTIME_LIBS = ("cublas64_12.dll", "cudnn_ops64_9.dll")
+else:
+    _CUDA_RUNTIME_LIBS = ("libcublas.so.12", "libcudnn_ops.so.9")
+
+
+def _preload_pip_cuda_libs() -> None:
+    """Load cuBLAS/cuDNN from the nvidia-*-cu12 wheels, if installed, so CTranslate2 finds them.
+
+    The wheels put their libraries in site-packages, which the dynamic loader does not
+    search; loading them by full path first makes CTranslate2's later lookup by name succeed.
+    """
+    import ctypes
+    import glob
+
+    for pkg in ("nvidia.cublas", "nvidia.cudnn"):
+        try:
+            module = __import__(pkg, fromlist=["__path__"])
+        except ImportError:
+            continue
+        for base in list(getattr(module, "__path__", [])):
+            libdir = os.path.join(base, "bin" if os.name == "nt" else "lib")
+            pattern = "*.dll" if os.name == "nt" else "lib*.so*"
+            for lib in sorted(glob.glob(os.path.join(libdir, pattern))):
+                try:
+                    ctypes.CDLL(lib, mode=getattr(ctypes, "RTLD_GLOBAL", 0))
+                except OSError:
+                    pass
+
+
+def _cuda_usable() -> bool:
+    """True when CTranslate2 sees a CUDA GPU and the cuBLAS/cuDNN libraries it needs can load."""
+    import ctypes
+
+    try:
+        import ctranslate2  # type: ignore
+
+        if ctranslate2.get_cuda_device_count() <= 0:
+            return False
+    except Exception:
+        return False
+    _preload_pip_cuda_libs()
+    for name in _CUDA_RUNTIME_LIBS:
+        try:
+            ctypes.CDLL(name)
+        except OSError:
+            print(f"[transcribe/local] CUDA GPU found but {name} is missing, using CPU", flush=True)
+            return False
+    return True
+
+
 def _resolve_device() -> str:
     configured = local_whisper_device()
     if configured != "auto":
         return configured
-    try:
-        import torch  # type: ignore
-        if torch.cuda.is_available():
-            # Test that CUDA actually works (catches missing cuBLAS/cuDNN libs)
-            torch.zeros(1, device="cuda")
-            return "cuda"
-    except (ImportError, OSError, RuntimeError):
-        pass
-    return "cpu"
+    # faster-whisper runs on CTranslate2, so ask it rather than torch, which Luna does not install.
+    return "cuda" if _cuda_usable() else "cpu"
 
 
 _VTT_WORD_TS_RE = re.compile(r"<((?:\d{2}:)?\d{2}:\d{2}[\.,]\d{3})>")
@@ -1275,16 +1319,9 @@ def transcribe_local(
         raise RuntimeError("CANCELLED_BY_USER")
 
     # Step 2: Native not found, resolve fallback STT engine
-    effective_stt = provider
-    if effective_stt == "auto":
-        if os.getenv("GROQ_API_KEY", "").strip():
-            effective_stt = "groq"
-        elif os.getenv("ELEVENLABS_API_KEY", "").strip():
-            effective_stt = "elevenlabs"
-        elif os.getenv("GEMINI_API_KEY", "").strip():
-            effective_stt = "gemini"
-        else:
-            effective_stt = "whisper"
+    effective_stt = _resolve_auto_stt() if provider == "auto" else provider
+    if provider == "auto" and effective_stt == "whisper" and not _whisper_installed():
+        raise RuntimeError(speech_to_text_unavailable_reason() or "faster-whisper is not installed.")
 
     cancel_kw = {"cancel_event": cancel_event} if cancel_event is not None else {}
 
@@ -1628,6 +1665,72 @@ def _transcribe_local_elevenlabs(
 
 
 
+# Whisper decodes its whole input into memory, and its features scale with length: a
+# four-hour file needs over 10 GB of RAM. Ten-minute windows keep memory flat.
+WHISPER_CHUNK_SECONDS = 600
+
+WHISPER_INSTALL_HINT = (
+    "Install local Whisper inside Luna's .venv, then restart Luna:\n"
+    "    uv pip install --python .venv/bin/python -r requirements-whisper.txt\n"
+    "(Windows: --python .venv\\Scripts\\python.exe)"
+)
+
+
+def _whisper_installed() -> bool:
+    import importlib.util
+
+    return importlib.util.find_spec("faster_whisper") is not None
+
+
+def _resolve_auto_stt() -> str:
+    """The provider Auto falls back to when a video has no YouTube captions."""
+    if os.getenv("GROQ_API_KEY", "").strip():
+        return "groq"
+    if os.getenv("ELEVENLABS_API_KEY", "").strip():
+        return "elevenlabs"
+    if os.getenv("GEMINI_API_KEY", "").strip():
+        return "gemini"
+    return "whisper"
+
+
+def speech_to_text_unavailable_reason() -> Optional[str]:
+    """Why a caption-less video cannot be transcribed with the current settings, or None.
+
+    Lets the pipeline stop before downloading audio it has no way to transcribe.
+    """
+    provider = transcribe_provider()
+    effective = _resolve_auto_stt() if provider == "auto" else provider
+    if effective != "whisper" or _whisper_installed():
+        return None
+    if provider == "auto":
+        return (
+            "This video has no YouTube captions, and no speech-to-text provider is set up. "
+            "Add a Groq, ElevenLabs or Gemini key in Settings > AI Providers, or use local Whisper. "
+            + WHISPER_INSTALL_HINT
+        )
+    return "Local Whisper is selected but faster-whisper is not installed. " + WHISPER_INSTALL_HINT
+
+
+def _whisper_windows(media_path: str) -> Tuple[float, List[Tuple[float, Optional[float]]]]:
+    """Media duration (0 if unknown) and (start, length) windows covering it.
+
+    Short or unmeasurable media gets one open-ended window: the whole file in one pass.
+    """
+    try:
+        duration = _probe_media_duration(media_path)
+    except Exception as e:
+        print(f"[transcribe/local] cannot read audio duration ({e}), transcribing in one pass", flush=True)
+        return 0.0, [(0.0, None)]
+    if duration <= WHISPER_CHUNK_SECONDS:
+        return duration, [(0.0, None)]
+    windows: List[Tuple[float, Optional[float]]] = []
+    start = 0.0
+    while start < duration:
+        windows.append((start, float(WHISPER_CHUNK_SECONDS)))
+        start += WHISPER_CHUNK_SECONDS
+    return duration, windows
+
+
 def _transcribe_local_whisper(
     media_path: str,
     language: Optional[str] = None,
@@ -1638,23 +1741,36 @@ def _transcribe_local_whisper(
     try:
         from faster_whisper import WhisperModel  # type: ignore
     except ImportError as e:
-        raise RuntimeError(
-            "faster-whisper is required for --mode local. Install it with:\n"
-            "    pip install -r requirements-whisper.txt"
-        ) from e
+        raise RuntimeError("faster-whisper is not installed. " + WHISPER_INSTALL_HINT) from e
 
     if cancel_event is not None and cancel_event.is_set():
         raise RuntimeError("CANCELLED_BY_USER")
 
     device = _resolve_device()
+    try:
+        return _run_whisper(WhisperModel, media_path, device, language, cancel_event)
+    except RuntimeError as e:
+        # A GPU that passed detection can still fail on first use (driver/library mismatch).
+        if device != "cuda" or "CANCELLED_BY_USER" in str(e) or local_whisper_device() == "cuda":
+            raise
+        print(f"[transcribe/local] CUDA failed ({e}), retrying on CPU", flush=True)
+        return _run_whisper(WhisperModel, media_path, "cpu", language, cancel_event)
+
+
+def _run_whisper(
+    whisper_model_cls,
+    media_path: str,
+    device: str,
+    language: Optional[str],
+    cancel_event: Optional[threading.Event],
+) -> Dict:
     compute_type = "float16" if device == "cuda" else "int8"
     whisper_model_name = local_whisper_model()
     print(f"[transcribe/local] faster-whisper model={whisper_model_name} device={device}", flush=True)
 
-    model = WhisperModel(whisper_model_name, device=device, compute_type=compute_type)
+    model = whisper_model_cls(whisper_model_name, device=device, compute_type=compute_type)
 
     transcribe_kwargs = {
-        "audio": media_path,
         "language": language,
         "beam_size": 5,
         "condition_on_previous_text": False,
@@ -1666,29 +1782,58 @@ def _transcribe_local_whisper(
     else:
         transcribe_kwargs["vad_filter"] = False
 
-    segments_iter, info = model.transcribe(**transcribe_kwargs)
+    total_dur, windows = _whisper_windows(media_path)
+    if len(windows) > 1:
+        print(f"[transcribe/local] transcribing {len(windows)} windows of {WHISPER_CHUNK_SECONDS}s", flush=True)
 
-    segments = []
+    segments: List[Dict] = []
     words: List[Dict] = []
-    total_dur = getattr(info, "duration", 0.0)
-    for s in segments_iter:
-        if cancel_event is not None and cancel_event.is_set():
-            raise RuntimeError("CANCELLED_BY_USER")
-        if total_dur > 0:
-            pct = (float(s.end) / float(total_dur)) * 100
-            print(f"[transcribe/local] {s.end:.1f}s / {total_dur:.1f}s ({pct:.1f}%)", flush=True)
+    duration = 0.0
+    with tempfile.TemporaryDirectory() as tmpdir:
+        for index, (offset, length) in enumerate(windows):
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("CANCELLED_BY_USER")
+            audio = media_path
+            if length is not None:
+                audio = os.path.join(tmpdir, f"window_{index:03d}.wav")
+                _run_ffmpeg(
+                    [
+                        "ffmpeg", "-y", "-loglevel", "error",
+                        "-ss", f"{offset:.3f}", "-t", f"{length:.3f}",
+                        "-i", media_path,
+                        "-vn", "-ac", "1", "-ar", "16000",
+                        audio,
+                    ],
+                    cancel_event=cancel_event,
+                )
+            segments_iter, info = model.transcribe(audio=audio, **transcribe_kwargs)
+            window_dur = float(getattr(info, "duration", 0.0) or 0.0)
+            total_dur = total_dur or window_dur
+            for s in segments_iter:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise RuntimeError("CANCELLED_BY_USER")
+                end = float(s.end) + offset
+                if total_dur > 0:
+                    pct = min(100.0, end / total_dur * 100)
+                    print(f"[transcribe/local] {end:.1f}s / {total_dur:.1f}s ({pct:.1f}%)", flush=True)
 
-        seg_words = _normalize_word_items(getattr(s, "words", None) or [])
-        words.extend(seg_words)
-        seg_start = seg_words[0]["start"] if seg_words else float(s.start)
-        seg_end = seg_words[-1]["end"] if seg_words else float(s.end)
-        segments.append({
-            "start": round(seg_start, 3),
-            "end": round(max(seg_start + 0.05, seg_end), 3),
-            "text": (s.text or "").strip(),
-        })
+                seg_words = [
+                    {"start": round(w["start"] + offset, 3), "end": round(w["end"] + offset, 3), "text": w["text"]}
+                    for w in _normalize_word_items(getattr(s, "words", None) or [])
+                ]
+                words.extend(seg_words)
+                seg_start = seg_words[0]["start"] if seg_words else float(s.start) + offset
+                seg_end = seg_words[-1]["end"] if seg_words else end
+                segments.append({
+                    "start": round(seg_start, 3),
+                    "end": round(max(seg_start + 0.05, seg_end), 3),
+                    "text": (s.text or "").strip(),
+                })
+            duration = max(duration, offset + window_dur)
+            if audio != media_path:
+                os.remove(audio)
 
-    duration = float(getattr(info, "duration", 0.0)) or (segments[-1]["end"] if segments else 0.0)
+    duration = duration or (segments[-1]["end"] if segments else 0.0)
     print(f"[transcribe/local] {len(segments)} segments, {len(words)} words, {duration:.0f}s of audio", flush=True)
     result: Dict = {"duration": duration, "segments": segments}
     if words:
