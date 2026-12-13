@@ -223,6 +223,29 @@ def _extract_youtube_video_id(source: str) -> Optional[str]:
     return None
 
 
+_KICK_VOD_ID_RE = re.compile(
+    r"/videos/([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})", re.IGNORECASE
+)
+
+
+def source_cache_id(source: str) -> Optional[str]:
+    """Id that names a source's cached files: the YouTube id, or a Kick VOD's UUID.
+
+    yt-dlp names downloads ``source_%(id)s``; knowing the id from the URL lets a
+    repeat job find them without asking the network first.
+    """
+    yt_id = _extract_youtube_video_id(source)
+    if yt_id:
+        return yt_id
+    parsed = urlparse(source)
+    host = (parsed.hostname or "").lower()
+    if host == "kick.com" or host.endswith(".kick.com"):
+        match = _KICK_VOD_ID_RE.search(parsed.path or "")
+        if match:
+            return match.group(1).lower()
+    return None
+
+
 def _resolve_local_path(source: str) -> Optional[str]:
     """Return a local filesystem path if the input already points at one."""
     parsed = urlparse(source)
@@ -551,7 +574,7 @@ def download_youtube_local(
     download_dir = shared_video_cache_dir() if use_shared_cache else raw_out_dir
     os.makedirs(download_dir, exist_ok=True)
 
-    video_id = _extract_youtube_video_id(video_url)
+    video_id = source_cache_id(video_url)
     if video_id:
         cached = _existing_download(download_dir, video_id, fmt)
         if not cached and download_dir != raw_out_dir and os.path.isdir(raw_out_dir):
@@ -674,7 +697,7 @@ def download_audio_only(
         out_dir = "output"
     os.makedirs(out_dir, exist_ok=True)
 
-    video_id = _extract_youtube_video_id(video_url)
+    video_id = source_cache_id(video_url)
     if video_id:
         for ext in (".m4a", ".webm", ".opus", ".ogg", ".mp3", ".mp4"):
             cand = os.path.join(out_dir, f"source_{video_id}_audio{ext}")

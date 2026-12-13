@@ -301,3 +301,59 @@ class TestPipelineStreamDetection(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRepeatJobsReuseCache(unittest.TestCase):
+    def test_cache_id_for_youtube_and_kick(self):
+        from luna.clipper.downloader import source_cache_id
+
+        self.assertEqual(source_cache_id("https://www.youtube.com/live/1MDilTLcBwc?si=x"), "1MDilTLcBwc")
+        self.assertEqual(
+            source_cache_id("https://kick.com/xqc/videos/01A0251F-ef48-702d-9289-d66922da0e84"),
+            "01a0251f-ef48-702d-9289-d66922da0e84",
+        )
+        self.assertIsNone(source_cache_id("https://kick.com/xqc"))
+        self.assertIsNone(source_cache_id("https://example.com/videos/01a0251f-ef48-702d-9289-d66922da0e84"))
+
+    def test_kick_chat_is_cached_between_jobs(self):
+        from luna.clipper import pipeline
+
+        url = "https://kick.com/xqc/videos/01a0251f-ef48-702d-9289-d66922da0e84"
+        info = {"channel_id": "668", "timestamp": 1_700_000_000, "duration": 60}
+        msgs = [ChatMessage(t=1.0, text="LUL", author="a"), ChatMessage(t=2.0, text="", author="b", kind="paid", amount="5 KICKS")]
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(pipeline, "fetch_kick_chat", return_value=msgs) as first:
+                self.assertEqual(pipeline._ChatFetch(url, info, True, tmp, None).result(), msgs)
+            first.assert_called_once()
+            with patch.object(pipeline, "fetch_kick_chat") as second:
+                again = pipeline._ChatFetch(url, info, True, tmp, None).result()
+            second.assert_not_called()
+            self.assertEqual([(m.t, m.kind, m.amount) for m in again], [(1.0, "msg", ""), (2.0, "paid", "5 KICKS")])
+
+    def test_cached_full_video_skips_section_downloads(self):
+        from luna.clipper import pipeline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = os.path.join(tmp, "_cache")
+            os.makedirs(cache)
+            src = os.path.join(cache, "source_abcdefghijk_1080p.mp4")
+            with open(src, "wb") as fh:
+                fh.write(b"x")
+            segs = [{"start": i * 5.0, "end": i * 5.0 + 4.5, "text": f"kalimat {i}."} for i in range(200)]
+            stages = []
+            with patch.object(pipeline, "shared_video_cache_dir", return_value=cache), \
+                    patch.object(pipeline, "probe_youtube_metadata", return_value={"id": "abcdefghijk", "duration": 1000, "live_status": "not_live"}), \
+                    patch.object(pipeline, "fetch_native_transcript_only") as native, \
+                    patch.object(pipeline, "download_clip_sections") as sections, \
+                    patch.object(pipeline, "download_youtube_local", return_value=src) as full, \
+                    patch.object(pipeline, "get_last_download_info", return_value={"id": "abcdefghijk", "duration": 1000}), \
+                    patch.object(pipeline, "transcribe_local", return_value={"segments": segs, "duration": 1000.0}), \
+                    patch.object(pipeline, "crop_highlights_local", side_effect=lambda s, top, **kw: [{**h, "clip_url": "/x.mp4"} for h in top]):
+                pipeline.generate_shorts(
+                    "https://www.youtube.com/watch?v=abcdefghijk", num_clips=1, fast_mode=True, zero_api=True,
+                    out_dir=os.path.join(tmp, "job"), on_status=stages.append,
+                )
+            native.assert_not_called()
+            sections.assert_not_called()
+            full.assert_called_once()
+            self.assertNotIn("fetching_sections", stages)
