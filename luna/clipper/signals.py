@@ -90,6 +90,12 @@ _DONOR_RE = re.compile(
     r"([\w.]{2,30})\s+(?:baru\s+saja\s+|just\s+)?(?:memberikan|mengirim(?:kan)?|nyawer|menyawer|donated|tipped|sent|gifted)\b",
     re.IGNORECASE,
 )
+# Overlay alerts that only show "<amount> dari/from <name>" (e.g. "IDR 30.000 dari Budi"), with no platform name.
+_AMOUNT_FROM_RE = re.compile(
+    r"(?:\b(?:rp\.?|idr)\s?\d[\d.,]*\s*(?:rb|ribu|k|jt|juta)?|[$€£]\s?\d[\d.,]*|\b\d[\d.,]*\s?(?:rb|ribu|usd|eur))"
+    r"\s+(?:dari|from|by|oleh)\s+@?([\w.]{2,30})",
+    re.IGNORECASE,
+)
 
 
 def _clip_text(text: str, limit: int = MAX_TAG_TEXT) -> str:
@@ -528,7 +534,9 @@ def transcript_events(segments: Sequence[Dict]) -> List[StreamEvent]:
 _OCR_ENGINE = None
 _OCR_FRAME_W = 960
 _OCR_FRAME_H = 540
-OCR_MAX_FRAMES = 720
+OCR_MAX_FRAMES = 1200
+# A paid alert still on screen this long is a mediashare video, not a short donation pop-up.
+OCR_MEDIASHARE_MIN_S = 12.0
 
 
 def _load_ocr_engine():
@@ -579,12 +587,13 @@ def classify_overlay_text(lines: Sequence[str]) -> Optional[StreamEvent]:
     platform = _DONATION_PLATFORM_RE.search(joined)
     amount = _AMOUNT_RE.search(joined)
     verb = _DONATE_VERB_RE.search(joined)
-    if not platform and not (amount and verb):
+    amount_from = _AMOUNT_FROM_RE.search(joined)
+    if not platform and not (amount and verb) and not amount_from:
         return None
     kind = "mediashare" if _MEDIASHARE_RE.search(joined) else "donation"
-    # Alerts are usually "<name> donated <amount>" plus the viewer's message on its own line.
+    # Alerts are usually "<name> donated <amount>" or "<amount> dari <name>", plus the viewer's message.
     who = ""
-    who_m = _DONOR_RE.search(joined)
+    who_m = _DONOR_RE.search(joined) or amount_from
     if who_m:
         who = who_m.group(1)
     msg = ""
@@ -592,7 +601,8 @@ def classify_overlay_text(lines: Sequence[str]) -> Optional[StreamEvent]:
         clean = line.strip()
         if len(clean) < 4:
             continue
-        if _DONATION_PLATFORM_RE.search(clean) or _AMOUNT_RE.search(clean) or _DONATE_VERB_RE.search(clean):
+        if (_DONATION_PLATFORM_RE.search(clean) or _AMOUNT_RE.search(clean) or _DONATE_VERB_RE.search(clean)
+                or _AMOUNT_FROM_RE.search(clean)):
             continue
         msg = clean
         break
@@ -662,7 +672,21 @@ def ocr_overlay_events(
             proc.wait(timeout=5)
         except Exception:
             pass
-    return _merge_events(events, gap=step * 1.5)
+    merged = _merge_events(events, gap=step * 1.5)
+    return label_long_alerts(merged, step)
+
+
+def label_long_alerts(events: List[StreamEvent], step: float) -> List[StreamEvent]:
+    """Mediashare overlays rarely print the word "mediashare", but they stay up for the whole video.
+
+    An OCR alert seen on two or more sampled frames that spans at least OCR_MEDIASHARE_MIN_S
+    is labelled a mediashare. One hit spans 1.5 steps, two consecutive hits span 2.5 steps.
+    """
+    min_span = max(OCR_MEDIASHARE_MIN_S, step * 2.4)
+    for ev in events:
+        if ev.kind == "donation" and ev.source == "ocr" and (ev.end - ev.start) >= min_span:
+            ev.kind = "mediashare"
+    return events
 
 
 # --------------------------------------------------------------------------- #
@@ -721,6 +745,13 @@ def build_stream_signals(
         events.extend(tx_events)
         sources.append("transcript")
 
+    if use_ocr and not ocr_available():
+        print(
+            "[signals/ocr] RapidOCR is not installed, so on-screen mediashare/donation alerts are skipped. "
+            "Install requirements-signals.txt to enable it.",
+            flush=True,
+        )
+        use_ocr = False
     if use_ocr:
         try:
             ocr_events = ocr_overlay_events(video_path, duration, cancel_check=cancel_check)

@@ -30,7 +30,7 @@ from .downloader import (
 )
 from .highlights import get_highlights
 from .llm import call_llm
-from .signals import ChatMessage, build_stream_signals, ocr_available
+from .signals import ChatMessage, build_stream_signals
 from .transcriber import fetch_native_transcript_only, speech_to_text_unavailable_reason, transcribe_local
 
 
@@ -439,9 +439,8 @@ def generate_shorts(
         # Transcript donation cues work on any video; chat, audio and OCR only on finished streams.
         if on_status:
             on_status("reading_stream_signals")
-        use_ocr = bool(
-            is_stream and source_path and mediashare_ocr_mode() != "off" and ocr_available()
-        )
+        # build_stream_signals logs a hint when OCR is wanted but RapidOCR is not installed.
+        use_ocr = bool(is_stream and source_path and mediashare_ocr_mode() != "off")
         chat_messages = chat_fetch.result() if chat_fetch is not None else []
         if cancel_event is not None and cancel_event.is_set():
             raise RuntimeError("CANCELLED_BY_USER")

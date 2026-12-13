@@ -154,6 +154,30 @@ class TestSignalDetection(unittest.TestCase):
         self.assertEqual((ev.kind, ev.who, ev.amount, ev.text), ("mediashare", "Budi", "Rp50.000", "bang reaksi video ini dong"))
         self.assertIsNone(signals.classify_overlay_text(["GG WP", "Round 3", "Score 12-4"]))
 
+    def test_overlay_alert_with_amount_dari_name_is_a_donation(self):
+        # Real alert text from a stream overlay: no platform name, just "<amount> dari <name>".
+        ev = signals.classify_overlay_text(["Banyakin kebaikan di dunia ya guys", "IDR 30.000 dari DanzAuliaSiJawa"])
+        self.assertEqual(
+            (ev.kind, ev.who, ev.amount, ev.text),
+            ("donation", "DanzAuliaSiJawa", "IDR 30.000", "Banyakin kebaikan di dunia ya guys"),
+        )
+        self.assertIsNone(signals.classify_overlay_text(["Rank 1,688,055", "Kills 12 from 20 rounds"]))
+
+    def test_long_ocr_alert_becomes_mediashare(self):
+        step = 9.5
+        short = StreamEvent(start=100.0, end=100.0 + step * 1.5, kind="donation", source="ocr")
+        long_ = StreamEvent(start=300.0, end=300.0 + step * 2.5, kind="donation", source="ocr")
+        chat = StreamEvent(start=500.0, end=530.0, kind="donation", source="chat")
+        out = signals.label_long_alerts([short, long_, chat], step)
+        self.assertEqual([e.kind for e in out], ["donation", "mediashare", "donation"])
+
+    def test_missing_ocr_engine_logs_a_hint_instead_of_failing(self):
+        with patch.object(signals, "ocr_available", return_value=False), \
+                patch("builtins.print") as fake_print:
+            sig = signals.build_stream_signals(duration=60.0, video_path="/nope.mp4", use_ocr=True, use_audio=False)
+        self.assertNotIn("ocr", sig.sources)
+        self.assertTrue(any("RapidOCR is not installed" in str(c) for c in fake_print.call_args_list))
+
     def test_ocr_and_audio_are_skipped_quietly_without_inputs(self):
         self.assertEqual(signals.ocr_overlay_events(None, 100.0), [])
         loud, excite = signals.compute_audio_timeline_chunked("/nope.mp4", 10.0)
