@@ -465,6 +465,15 @@ def create_youtube_dl(ydl_opts: Dict[str, Any], ytdlp_mod: Any = None):
     if ytdlp_mod is None:
         import yt_dlp as ytdlp_mod  # type: ignore
 
+    # One place for the user's proxy, so every downloader (and Kick, which ISPs
+    # block in some countries) goes through it without each caller opting in.
+    if "proxy" not in ydl_opts:
+        from .config import network_proxy
+
+        proxy = network_proxy()
+        if proxy:
+            ydl_opts = {**ydl_opts, "proxy": proxy}
+
     ydl_cls = getattr(ytdlp_mod, "YoutubeDL", None)
     if not isinstance(ydl_cls, type):
         return ytdlp_mod.YoutubeDL(ydl_opts)

@@ -1316,7 +1316,7 @@ function syncHeroModeUI() {
     closeDropdownSmoothly('platformMenu', 'platformChevron', 'platformDropdownBtn', 0);
     currentPlatform = 'youtube';
     applyPlatformVisuals('youtube');
-    if (mainUrlInput) mainUrlInput.placeholder = 'Paste a YouTube link';
+    if (mainUrlInput) mainUrlInput.placeholder = 'Paste a YouTube or Kick VOD link';
     const action = resolveCurrentAction();
     setMainActionLabel('Generate');
     updateDrawer({ id: action, label: 'AI Short Clips', btnText: 'Generate', drawer: 'ai-clip' });
@@ -1395,7 +1395,7 @@ function isYoutubeShortUrl(url) {
   }
 }
 
-const SUPPORTED_MEDIA_DOMAINS = ['youtube.com', 'youtu.be', 'instagram.com', 'instagr.am', 'tiktok.com'];
+const SUPPORTED_MEDIA_DOMAINS = ['youtube.com', 'youtu.be', 'instagram.com', 'instagr.am', 'tiktok.com', 'kick.com'];
 const QUALITY_LABELS = { '1080': '1080p FHD', '720': '720p HD' };
 
 function isSupportedMediaHost(hostname) {
@@ -1439,6 +1439,13 @@ function extractVideoInfoInstant(url) {
       platform: 'Instagram',
       thumbnail: null,
       title: 'Loading Reels title...'
+    };
+  }
+  if (host === 'kick.com' || host.endsWith('.kick.com')) {
+    return {
+      platform: 'Kick',
+      thumbnail: null,
+      title: 'Loading Kick VOD title...'
     };
   }
   return null;
@@ -1726,6 +1733,16 @@ function detectUrlPlatform(url) {
       return;
     }
     switchPlatform('instagram', false);
+    return;
+  }
+  if (host === 'kick.com' || host.endsWith('.kick.com')) {
+    // Kick VODs go through the AI Clipper, which runs on the YouTube clipper form.
+    isYoutubeShortLocked = false;
+    syncYoutubeShortLockUI();
+    if (currentMainTab === 'clipper' && currentPlatform !== 'youtube') switchPlatform('youtube', false);
+    if (currentMainTab !== 'clipper') {
+      showToast('Kick links work in AI Clipper. Open the AI Clipper tab to clip a Kick VOD.', 'info');
+    }
     return;
   }
   if (host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be' || host.endsWith('.youtu.be') || (!host && (checkHost.includes('youtube.com') || checkHost.includes('youtu.be')))) {
@@ -3805,7 +3822,7 @@ async function triggerAction() {
     mainUrlInput.classList.add('ring-2', 'ring-red-500/60');
     setTimeout(() => mainUrlInput.classList.remove('ring-2', 'ring-red-500/60'), 1500);
     const invalidMsg = currentMainTab === 'clipper'
-      ? 'The YouTube URL is invalid or incomplete. Make sure it starts with https:// and points to youtube.com or youtu.be.'
+      ? 'The video URL is invalid or incomplete. Make sure it starts with https:// and points to youtube.com, youtu.be or kick.com.'
       : 'The video URL is invalid or incomplete. Make sure it starts with https:// and belongs to a supported platform.';
     showNoticeModal('Invalid URL', invalidMsg);
     return;
@@ -3815,13 +3832,14 @@ async function triggerAction() {
     let isYtHost = false;
     try {
       const host = new URL(url).hostname.replace(/^www\./, '').toLowerCase();
-      isYtHost = host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be' || host.endsWith('.youtu.be');
+      isYtHost = host === 'youtube.com' || host.endsWith('.youtube.com') || host === 'youtu.be' || host.endsWith('.youtu.be')
+        || host === 'kick.com' || host.endsWith('.kick.com');
     } catch (_) {}
     if (!isYtHost) {
       mainUrlInput.focus();
       mainUrlInput.classList.add('ring-2', 'ring-red-500/60');
       setTimeout(() => mainUrlInput.classList.remove('ring-2', 'ring-red-500/60'), 1500);
-      showNoticeModal('YouTube URL required', 'AI Clipper supports YouTube video URLs only. Switch to Studio to download Instagram or TikTok links.');
+      showNoticeModal('YouTube or Kick URL required', 'AI Clipper supports YouTube videos and Kick VODs. Switch to Studio to download Instagram or TikTok links.');
       return;
     }
   }
@@ -4933,6 +4951,10 @@ function updateProgressUI(stage, data) {
       stageMainTitle.innerText = 'Transcript';
       stageSubTitle.innerText = (pData && pData.stage_detail) || 'Transcribing audio with speech-to-text';
       setTaskStatusMap({ ingest: 'done', transcript: 'running' }, pData, 0);
+    } else if (stage === 'reading_stream_signals') {
+      stageMainTitle.innerText = 'Stream Signals';
+      stageSubTitle.innerText = (pData && pData.stage_detail) || 'Chat replay, mediashare alerts and stream audio';
+      setTaskStatusMap({ ingest: 'done', transcript: 'done', virality: 'running' }, pData, 0);
     } else if (stage === 'detecting_highlights' || stage === 'ranking_highlights') {
       const isLocalMode = String(pData.analysis_mode || activeTaskAnalysisMode || '').toLowerCase() === 'local';
       stageMainTitle.innerText = 'Moment Analysis';
@@ -7032,6 +7054,24 @@ function captureSettingsSnapshot() {
   el.addEventListener('change', syncSettingsDirtyState);
 });
 
+async function saveNetworkProxy() {
+  const input = document.getElementById('inputNetworkProxy');
+  if (!input) return;
+  const value = input.value.trim();
+  try {
+    const res = await fetch('/api/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ network_proxy: value })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || 'Could not save proxy');
+    showToast(value ? 'Proxy saved. New downloads use it.' : 'Proxy removed. Downloads connect directly.');
+  } catch (err) {
+    showToast(err.message || 'Could not save proxy', true);
+  }
+}
+
 async function loadSettingsData() {
   try {
     const res = await fetch('/api/settings');
@@ -7065,6 +7105,8 @@ async function loadSettingsData() {
       const el = document.getElementById(id);
       if (el && value !== undefined) el.value = value;
     }
+    const proxyInput = document.getElementById('inputNetworkProxy');
+    if (proxyInput && data.network_proxy !== undefined) proxyInput.value = data.network_proxy || '';
     // The dropdowns render from their hidden input values.
     syncFreeFastModeUI();
     updateAiOptionsButtonsUI();

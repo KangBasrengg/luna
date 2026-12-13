@@ -384,6 +384,12 @@ def _populate_download_info(info: Dict) -> Dict:
         "chapters": _extract_chapters(info),
         "categories": [str(c).strip() for c in (info.get("categories") or [])[:5] if str(c).strip()],
         "subtitle_tracks": _extract_subtitle_tracks(info),
+        # Stream signals need to know whether this was a livestream and, for Kick,
+        # which channel and wall-clock start time to ask the chat history for.
+        "live_status": str(info.get("live_status") or ("was_live" if info.get("was_live") else "")),
+        "extractor_key": str(info.get("extractor_key") or ""),
+        "channel_id": str(info.get("channel_id") or ""),
+        "timestamp": info.get("timestamp") or info.get("release_timestamp") or 0,
     }
     with _LAST_DOWNLOAD_INFO_LOCK:
         _LAST_DOWNLOAD_INFO = populated
@@ -501,11 +507,11 @@ def raise_if_active_livestream(info: Optional[Dict]) -> None:
     live_status = str((info or {}).get("live_status") or "").strip().lower()
     if live_status == "is_upcoming":
         raise ActiveLivestreamError(
-            "This YouTube livestream or premiere has not started yet. "
+            "This livestream or premiere has not started yet. "
             "Wait until it finishes, then try again."
         )
     raise ActiveLivestreamError(
-        "This YouTube livestream is still in progress. "
+        "This livestream is still in progress. "
         "Wait until the stream finishes before downloading or clipping."
     )
 
@@ -679,8 +685,15 @@ def download_audio_only(
         if cached_vid:
             return cached_vid
 
+    host = (urlparse(video_url).hostname or "").lower()
+    # Kick's HLS variants all carry video; the smallest one is the cheapest way to get the audio.
+    audio_format = (
+        "bestaudio/worst"
+        if host == "kick.com" or host.endswith(".kick.com")
+        else "bestaudio[format_note*=original]/bestaudio/best"
+    )
     ydl_opts = {
-        "format": "bestaudio[format_note*=original]/bestaudio/best",
+        "format": audio_format,
         "format_sort": CLIPPER_FORMAT_SORT,
         "outtmpl": os.path.join(out_dir, "source_%(id)s_audio.%(ext)s"),
         "quiet": True,

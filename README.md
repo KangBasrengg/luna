@@ -164,6 +164,8 @@ You can also update from a terminal by re-running the install command above, or 
 | Workspace | None | Organizes, previews, searches, bulk-selects, renames, and manages local downloads and clips |
 | Interface & Settings | None | Full Light and Dark themes, Side Navigation (default drawer with Recent Workspaces) or Top Pill Bar, 6-tab Settings modal with interactive Media Storage donut breakdown, and Dark Studio background presets (`Default Dark` + static/motion presets) |
 | Local Whisper transcription | None for transcription | Install `requirements-whisper.txt` and set `LOCAL_TRANSCRIBE_PROVIDER=whisper` |
+| Livestream signals | None | For finished YouTube streams and Kick VODs, AI clips also read the chat replay (spikes, laugh floods, superchats, donation bots), donations and mediashares read aloud, and stream loudness, so the streamer reacting to a viewer's mediashare gets picked. Install `requirements-signals.txt` to also OCR on-screen mediashare alerts |
+| Kick VODs | None | Paste a `kick.com/<channel>/videos/<id>` link in AI Clipper. If Kick is blocked where you are, set a proxy in **Settings > Media Storage > Network Proxy** (`LUNA_PROXY`) or use a VPN |
 | Cookies for restricted videos | None | Optional upload in Settings for age- or login-gated sources (`cookies.txt`) |
 
 API keys are optional even for AI Short Clips thanks to Zero-API offline scoring and YouTube caption extraction. Add cloud keys in **Settings > AI Providers** only when you want LLM ranking or cloud transcription (`OpenAI-compatible` auto-loads available chat models from any base URL); only the audio or transcript needed for clipping is sent to your chosen provider, and you should never commit `.env` or `cookies.txt`.

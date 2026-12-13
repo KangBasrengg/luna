@@ -251,3 +251,61 @@ def require_elevenlabs_key() -> str:
             "ELEVENLABS_API_KEY is not set. Add it in Settings or .env, or choose another transcription provider."
         )
     return api_key
+
+
+# Optional proxy for every yt-dlp download and the chat-replay fetchers.
+# Some sites (Kick in Indonesia, for example) are blocked by ISPs; a proxy
+# (http://, https:// or socks5://) or a system-wide VPN gets around that.
+_SUPPORTED_PROXY_SCHEMES = ("http://", "https://", "socks4://", "socks4a://", "socks5://", "socks5h://")
+
+
+def normalize_proxy_url(value: Optional[str]) -> Optional[str]:
+    """Return a cleaned proxy URL, "" to clear it, or None when the value is not a usable proxy."""
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    if "\n" in raw or "\r" in raw or " " in raw or len(raw) > 512:
+        return None
+    if not raw.lower().startswith(_SUPPORTED_PROXY_SCHEMES):
+        return None
+    return raw
+
+
+def network_proxy() -> str:
+    """Proxy URL from LUNA_PROXY, or "" for a direct connection."""
+    return normalize_proxy_url(os.getenv("LUNA_PROXY", "")) or ""
+
+
+def mask_proxy_url(value: str) -> str:
+    """Hide a proxy password before the URL is shown in the UI or logs."""
+    from urllib.parse import urlsplit, urlunsplit
+
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return ""
+    if parts.password is None:
+        return raw
+    host = parts.hostname or ""
+    if parts.port:
+        host = f"{host}:{parts.port}"
+    netloc = f"{parts.username or ''}:****@{host}"
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
+def _env_flag(name: str, default: str = "auto") -> str:
+    return (os.getenv(name, "").strip().lower() or default)
+
+
+def stream_signals_enabled() -> bool:
+    """Chat replay, mediashare and long-stream audio signals (LUNA_STREAM_SIGNALS=off disables them)."""
+    return _env_flag("LUNA_STREAM_SIGNALS") not in ("0", "off", "false", "no")
+
+
+def mediashare_ocr_mode() -> str:
+    """'auto' runs overlay OCR when RapidOCR is installed, 'off' never runs it."""
+    value = _env_flag("LUNA_MEDIASHARE_OCR")
+    return "off" if value in ("0", "off", "false", "no") else "auto"

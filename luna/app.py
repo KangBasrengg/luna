@@ -65,6 +65,9 @@ from .clipper.config import (
     DEFAULT_OPENAI_BASE_URL,
     clip_language,
     default_fast_partial,
+    mask_proxy_url,
+    network_proxy,
+    normalize_proxy_url,
     elevenlabs_base_url,
     elevenlabs_stt_model,
     free_fast_mode,
@@ -418,7 +421,7 @@ def external_url_problem(url: str) -> Optional[str]:
     hostname_lower = hostname.lower().strip("[]")
     # yt-dlp would fetch any URL it is given, so only hand it the sites Luna supports.
     if detect_platform(url) == "unknown":
-        return "Only YouTube, TikTok and Instagram links are supported."
+        return "Only YouTube, Kick, TikTok and Instagram links are supported."
     try:
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
     except ValueError:
@@ -426,6 +429,11 @@ def external_url_problem(url: str) -> Optional[str]:
     try:
         infos = socket.getaddrinfo(hostname_lower, port, proto=socket.IPPROTO_TCP)
     except socket.gaierror:
+        # Behind a proxy the proxy resolves the name, and blocked sites (Kick in
+        # Indonesia) often fail local DNS on purpose. The host is already on the
+        # supported-platform list, so letting the proxy try is safe.
+        if network_proxy():
+            return None
         return "Could not reach that site. Check your internet connection and try again."
     if not infos:
         return "Could not reach that site. Check your internet connection and try again."
@@ -620,6 +628,7 @@ _PLATFORM_DOMAINS = {
     "tiktok.com": "tiktok",
     "instagram.com": "instagram",
     "instagr.am": "instagram",
+    "kick.com": "kick",
 }
 
 
@@ -670,12 +679,21 @@ def _enforce_youtube_short_policy(req: "ProcessRequest") -> "ProcessRequest":
 
 
 def _enforce_ai_clip_platform_policy(req: "ProcessRequest") -> None:
-    """Reject non-YouTube URLs when AI Clipper is requested."""
-    if req.action in ("type_yt_ai_clip", "ai_clip") and detect_platform(req.url) != "youtube":
-        raise HTTPException(
-            status_code=400,
-            detail="AI Clipper only supports YouTube URLs. Use Downloader in Studio for Instagram or TikTok.",
-        )
+    """Reject URLs AI Clipper cannot clip, and keep Kick (AI Clipper only) out of the other modes."""
+    platform = detect_platform(req.url)
+    if req.action in ("type_yt_ai_clip", "ai_clip"):
+        if platform not in ("youtube", "kick"):
+            raise HTTPException(
+                status_code=400,
+                detail="AI Clipper only supports YouTube URLs and Kick VODs. Use Downloader in Studio for Instagram or TikTok.",
+            )
+        if platform == "kick" and "/videos/" not in (urllib.parse.urlparse(req.url.strip()).path or ""):
+            raise HTTPException(
+                status_code=400,
+                detail="Use a finished Kick VOD link (kick.com/<channel>/videos/<id>). Live Kick streams cannot be clipped.",
+            )
+    elif platform == "kick":
+        raise HTTPException(status_code=400, detail="Kick links are supported in AI Clipper only.")
 
 
 def _safe_join(base_dir: str, *parts: str) -> str:
@@ -1656,7 +1674,7 @@ async def api_info(req: InfoRequest):
     # 2. Extract full info with yt-dlp asynchronously if duration is still missing
     def _extract_ydl():
         opts = get_ytdl_base_opts({"skip_download": True, "noplaylist": True})
-        opts["socket_timeout"] = 10 if platform in ("tiktok", "instagram") else 6
+        opts["socket_timeout"] = 10 if platform in ("tiktok", "instagram", "kick") else 6
         if platform == "tiktok":
             opts["http_headers"] = _TIKTOK_BROWSER_HEADERS
 
@@ -1668,7 +1686,7 @@ async def api_info(req: InfoRequest):
 
     try:
         ydl_task = asyncio.to_thread(_extract_ydl)
-        timeout_sec = 12.0 if platform in ("tiktok", "instagram") else 8.0
+        timeout_sec = 12.0 if platform in ("tiktok", "instagram") else (20.0 if platform == "kick" else 8.0)
         info = await asyncio.wait_for(ydl_task, timeout=timeout_sec)
         dur = info.get("duration") or fast_duration or 0
         default_channel = "TikTok" if platform == "tiktok" else ("Instagram" if platform == "instagram" else "YouTube")
@@ -2399,6 +2417,11 @@ def _worker_process(job_id: str, req: ProcessRequest):
                     jobs[job_id]["download_speed"] = ""
                     jobs[job_id]["download_eta"] = ""
                     jobs[job_id]["stage_detail"] = "Extracting and transcribing audio..."
+                elif stage == "reading_stream_signals":
+                    _set_progress(65.0)
+                    jobs[job_id]["download_speed"] = ""
+                    jobs[job_id]["download_eta"] = ""
+                    jobs[job_id]["stage_detail"] = "Reading chat replay, mediashare and stream audio..."
                 elif stage in ("ranking_highlights", "detecting_highlights"):
                     _set_progress(65.0)
                     jobs[job_id]["step_progress"] = 0.0
@@ -3711,6 +3734,7 @@ class SettingsUpdateRequest(BaseModel):
     elevenlabs_api_key: Optional[str] = None
     storage_dir: Optional[str] = None
     migrate_files: Optional[bool] = False
+    network_proxy: Optional[str] = None
 
     @field_validator("openai_api_key", "gemini_api_key", "groq_api_key", "elevenlabs_api_key")
     @classmethod
@@ -3790,6 +3814,8 @@ async def api_get_settings():
         "has_elevenlabs_api_key": bool(elevenlabs_key.strip()),
         "elevenlabs_model": elevenlabs_stt_model(),
         "storage_dir": curr_storage,
+        # The password part is masked; the UI only shows which proxy is in use.
+        "network_proxy": mask_proxy_url(network_proxy()),
         "status": {
             "ffmpeg": has_ffmpeg,
             "ytdlp": ytdlp_ver,
@@ -3869,6 +3895,15 @@ async def api_save_settings(req: SettingsUpdateRequest):
     ):
         if value and value.strip() != _mask_key(os.getenv(env_key, "")):
             updates[env_key] = value.strip()
+
+    if req.network_proxy is not None and req.network_proxy.strip() != mask_proxy_url(network_proxy()):
+        cleaned_proxy = normalize_proxy_url(req.network_proxy)
+        if cleaned_proxy is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Proxy must look like http://host:port or socks5://user:pass@host:port",
+            )
+        updates["LUNA_PROXY"] = cleaned_proxy
 
     migrated_info = None
     if req.storage_dir is not None and req.storage_dir.strip():

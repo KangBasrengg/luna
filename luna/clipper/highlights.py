@@ -30,6 +30,7 @@ from .local_scorer import (
     compute_heatmap_prominence,
     score_segments_locally,
 )
+from .signals import SIGNAL_PROMPT_RULE, StreamSignals
 from .text_boundaries import (
     detect_content_type,
     refine_clip_segment_bounds,
@@ -445,6 +446,45 @@ def _to_highlight(
     }
 
 
+def _anchor_to_stream_events(
+    highlights: List[Dict],
+    segments: List[Dict],
+    signals: StreamSignals,
+    *,
+    soft_max_s: float,
+) -> List[Dict]:
+    """Pull a clip's start back to include the mediashare/donation it reacts to, and label its signals.
+
+    The model and the boundary polish both cut on speech, so a clip often opens
+    on the streamer's reaction and loses the viewer's video that caused it.
+    """
+    from .signals import MEDIASHARE_LEAD_IN_S
+
+    starts = [float(seg["start"]) for seg in segments]
+    out: List[Dict] = []
+    for h in highlights:
+        h = dict(h)
+        s_t, e_t = float(h["start_time"]), float(h["end_time"])
+        ev_start = signals.mediashare_start_before(s_t, e_t)
+        if ev_start is not None:
+            target = max(0.0, ev_start - MEDIASHARE_LEAD_IN_S)
+            idx = max(0, bisect.bisect_right(starts, target) - 1)
+            new_s = round(max(0.0, starts[idx] - LEAD_IN), 2)
+            others = [o for o in highlights if o is not None and o.get("start_time") != h.get("start_time")]
+            fits = (e_t - new_s) <= soft_max_s + 10.0
+            clear = not any(float(o["end_time"]) > new_s and float(o["start_time"]) < s_t for o in others)
+            if new_s < s_t and fits and clear:
+                h["start_time"] = new_s
+                if h.get("peak_time") is not None and float(h["peak_time"]) < new_s:
+                    h["peak_time"] = new_s
+        labels = signals.window_labels(float(h["start_time"]), e_t)
+        if labels:
+            existing = [t for t in (h.get("signal_tags") or []) if t not in labels]
+            h["signal_tags"] = (labels + existing)[:3]
+        out.append(h)
+    return out
+
+
 def _drop_overlaps(highlights: List[Dict]) -> List[Dict]:
     """Keep the higher-scored clip and reject any overlapping time ranges."""
     kept: List[Dict] = []
@@ -524,8 +564,11 @@ def _format_window_lines(
     chapter_starts: Optional[Dict[int, str]] = None,
     reaction_tags_by_seg: Optional[Dict[int, List[str]]] = None,
     audio_surge_segs: Optional[Set[int]] = None,
+    signals: Optional[StreamSignals] = None,
 ) -> str:
     lines: List[str] = []
+    seen_events: set = set()
+    use_signals = signals is not None and signals.has_any()
     for i in window:
         if i > window.start:
             if chapter_starts and i in chapter_starts:
@@ -543,6 +586,10 @@ def _format_window_lines(
                 badges.append(f"[{lbl}]")
         if audio_surge_segs and i in audio_surge_segs:
             badges.append("[AUDIO SURGE]")
+        if use_signals:
+            sig_tag = signals.line_tags(seg["start"], seg["end"], seen_events=seen_events)
+            if sig_tag:
+                badges.append(sig_tag)
         tag_str = (" " + " ".join(badges)) if badges else ""
         lines.append(f"{i} [{_format_ts(seg['start'])}]{tag_str} {seg['text']}")
     return "\n".join(lines)
@@ -618,6 +665,8 @@ def _global_rank_candidates(
             entry["reactions"] = rx_labels[:4]
         if has_aud_peak:
             entry["audio_peak"] = True
+        if h.get("_stream_signals"):
+            entry["stream_signals"] = list(h["_stream_signals"])
         compact.append(entry)
 
     focus_rule = (
@@ -626,6 +675,12 @@ def _global_rank_candidates(
         if clean_focus
         else ""
     )
+    if any("stream_signals" in c for c in compact):
+        focus_rule += (
+            "- `stream_signals` mark moments the live audience reacted to (Mediashare = streamer reacting to a "
+            "viewer's paid media, Donation = paid alert, Chat Spike = chat exploded). Prefer them over "
+            "similar candidates without signals.\n"
+        )
     video_hint = f", title: {video_title[:80]}" if video_title else ""
     prompt = GLOBAL_RANK_PROMPT.format(
         content_type=content_type,
@@ -1093,8 +1148,11 @@ def get_highlights(
     video_title: Optional[str] = None,
     video_channel: Optional[str] = None,
     chapters: Optional[List[Dict]] = None,
+    signals: Optional[StreamSignals] = None,
 ) -> Dict:
     """Return {"highlights": [...]} sorted by score, using LLM or Zero-API local scoring."""
+    if signals is not None and not signals.has_any():
+        signals = None
     resolved_llm_fn = llm_fn or call_llm
     lang_code = normalize_clip_language(clip_language) or cfg_clip_language()
     lang_rule = clip_language_instruction(lang_code)
@@ -1154,6 +1212,7 @@ def get_highlights(
             reactions=transcript.get("reactions"),
             chapters=chapters,
             audio_signals=audio_signals,
+            signals=signals,
         )
         return {"highlights": local_picks, "mode": "zero_api", "content_type": content_type}
 
@@ -1169,6 +1228,8 @@ def get_highlights(
     clean_focus = " ".join(str(focus_prompt or "").split())[:240]
     focus_instruction = f"- MUST focus specifically on moments matching: {clean_focus}\n" if clean_focus else ""
     strategy_rule = _strategy_instruction(content_type)
+    if signals is not None:
+        strategy_rule += SIGNAL_PROMPT_RULE
     include_replayed = bool(heatmap) and content_type != "listicle"
     enriched_heatmap = compute_heatmap_prominence(heatmap) if include_replayed else []
     prompt_low = eff_min_s if explicit_bounds else (SOFT_MIN_CLIP_SECONDS if duration >= 28.0 else MIN_CLIP_SECONDS)
@@ -1255,6 +1316,7 @@ def get_highlights(
             chapter_starts=chapter_starts or None,
             reaction_tags_by_seg=reaction_tags_by_seg or None,
             audio_surge_segs=audio_surge_segs or None,
+            signals=signals,
         )
         replay_legend = (
             "- `[REPLAYED XX%]`: Most Replayed viewer spike on YouTube\n"
@@ -1376,6 +1438,7 @@ def get_highlights(
                     chapter_starts=chapter_starts or None,
                     reaction_tags_by_seg=reaction_tags_by_seg or None,
                     audio_surge_segs=audio_surge_segs or None,
+                    signals=signals,
                 ),
             )
             try:
@@ -1412,6 +1475,12 @@ def get_highlights(
         )
         if safety_cands:
             highlights.extend(safety_cands)
+
+    if signals is not None:
+        for h in highlights:
+            labels = signals.window_labels(h["start_time"], h["end_time"])
+            if labels:
+                h["_stream_signals"] = labels
 
     # Stage 2 Global Head-Editor Ranking: read full clip transcripts and real audience signals
     if (
@@ -1473,6 +1542,9 @@ def get_highlights(
             llm_fn=resolved_llm_fn,
             cancel_event=cancel_event,
         )
+
+    if signals is not None and highlights:
+        highlights = _anchor_to_stream_events(highlights, segments, signals, soft_max_s=eff_soft_max_s)
 
     clean_highlights = _strip_internal_fields(highlights)
     print(
