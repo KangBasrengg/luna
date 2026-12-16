@@ -83,6 +83,16 @@ def _resolve_source_download_fmt(download_format: str, aspect_ratio: str) -> str
     return download_format
 
 
+def should_fetch_audio(
+    has_native_subs: bool,
+    zero_api: bool,
+    has_heatmap: bool,
+    duration: float,
+) -> bool:
+    """True when the fast path should download full audio ahead of highlight selection."""
+    return (not has_native_subs) or (bool(zero_api) and float(duration or 0.0) <= 7200.0)
+
+
 def _attach_partial_sections(top: List[Dict], sections: List[Dict]) -> Tuple[List[Dict], bool]:
     """Attach covering section paths + source offsets per clip or per compilation segment."""
     def _covers(sec: Dict, rs: float, re_ts: float) -> bool:
@@ -215,23 +225,27 @@ def generate_shorts(
             unavailable = speech_to_text_unavailable_reason()
             if unavailable:
                 raise RuntimeError(unavailable)
+        if has_native_subs and on_status:
+            on_status("transcript_found")
         has_heatmap = bool(meta_info.get("heatmap"))
         effective_zero_api = bool(zero_api) or (zero_api is None and llm_provider() == "local")
-        need_audio = (not has_native_subs) or (effective_zero_api and not has_heatmap and dur_meta <= 1800.0)
+        need_audio = should_fetch_audio(has_native_subs, effective_zero_api, has_heatmap, dur_meta)
         if need_audio:
             if on_status:
-                on_status("extracting_audio")
+                on_status("downloading_audio_signals" if has_native_subs else "extracting_audio")
             try:
-                audio_path = download_audio_only(youtube_url, out_dir=out_dir, progress_hook=progress_hook)
+                audio_path = download_audio_only(
+                    youtube_url,
+                    out_dir=out_dir,
+                    progress_hook=progress_hook,
+                    low_bitrate=has_native_subs,
+                )
             except ActiveLivestreamError:
                 raise
             except Exception as aud_err:
                 print(f"[pipeline/fast] audio-only stream notice: {aud_err}", flush=True)
                 audio_path = None
-        if has_native_subs:
-            if on_status:
-                on_status("transcript_found")
-        elif audio_path:
+        if not has_native_subs and audio_path:
             tx_kw = {"cancel_event": cancel_event} if cancel_event is not None else {}
             transcript = transcribe_local(audio_path, video_url=youtube_url, language=language, on_status=on_status, **tx_kw)
 
@@ -328,6 +342,18 @@ def generate_shorts(
     all_highlights: List[Dict] = highlights_result.get("highlights", [])
     if not all_highlights:
         raise RuntimeError("Highlight generator returned zero clips.")
+    windows_total = int(highlights_result.get("windows_total", 0) or 0)
+    windows_failed = int(highlights_result.get("windows_failed", 0) or 0)
+    coverage_pct = float(
+        highlights_result.get("coverage_pct", 100.0) if windows_total > 0 else 100.0
+    )
+    partial_analysis_warning = ""
+    if windows_failed > 0 and windows_total > 0:
+        partial_analysis_warning = (
+            f"{windows_failed} of {windows_total} video sections failed to analyze "
+            f"({coverage_pct:.0f}% coverage); run again to resume."
+        )
+        print(f"[pipeline] WARNING: {partial_analysis_warning}", flush=True)
 
     top_sorted = sorted(all_highlights, key=_highlight_sort_key, reverse=True)[:num_clips]
     top = [{k: v for k, v in h.items() if k != "_rank_score"} for h in top_sorted]
@@ -436,6 +462,12 @@ def generate_shorts(
                 f"Generated {generated_clips} of {requested_clips} requested clips "
                 "(video duration or non-overlapping segment limits reached)."
             )
+    if partial_analysis_warning:
+        clip_count_note = (
+            f"{clip_count_note} {partial_analysis_warning}".strip()
+            if clip_count_note
+            else partial_analysis_warning
+        )
 
     final_info = get_last_download_info() or info or meta_info
     scoring_mode = "local" if effective_zero_api else llm_provider()
@@ -448,6 +480,10 @@ def generate_shorts(
         "generated_clips": generated_clips,
         "failed_clips": failed_clips,
         "clip_count_note": clip_count_note,
+        "partial_analysis_warning": partial_analysis_warning,
+        "windows_total": windows_total,
+        "windows_failed": windows_failed,
+        "coverage_pct": coverage_pct,
         "title": final_info.get("title", ""),
         "channel": final_info.get("channel") or final_info.get("uploader", ""),
         "transcribe_provider": transcript.get("provider", "YouTube Captions"),

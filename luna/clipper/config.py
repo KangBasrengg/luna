@@ -128,6 +128,18 @@ def local_whisper_model() -> str:
     return os.getenv("LOCAL_WHISPER_MODEL", "").strip() or "base"
 
 
+def resolve_local_whisper_model(duration_s: Optional[float] = None, device: str = "cpu") -> str:
+    """Pick default Whisper model by hardware and duration (CUDA -> 'medium', CPU <=90m -> 'small', long CPU -> 'base')."""
+    explicit = os.getenv("LOCAL_WHISPER_MODEL", "").strip()
+    if explicit:
+        return explicit
+    if str(device or "").strip().lower() == "cuda":
+        return "medium"
+    if duration_s is not None and 0.0 < float(duration_s) <= 5400.0:
+        return "small"
+    return "base"
+
+
 def local_whisper_device() -> str:
     return os.getenv("LOCAL_WHISPER_DEVICE", "").strip() or "auto"  # auto / cpu / cuda
 
@@ -251,3 +263,25 @@ def require_elevenlabs_key() -> str:
             "ELEVENLABS_API_KEY is not set. Add it in Settings or .env, or choose another transcription provider."
         )
     return api_key
+
+
+def llm_concurrency() -> int:
+    """Parallel Stage 1 window workers (default 1 for Gemini Free Tier 5 RPM; clamped 1..8)."""
+    raw = os.getenv("LLM_CONCURRENCY", "").strip()
+    if not raw:
+        return 1
+    try:
+        return max(1, min(8, int(raw)))
+    except ValueError:
+        return 1
+
+
+def llm_min_interval_s() -> float:
+    """Minimum interval in seconds between live LLM requests (set to 12 for Gemini Free Tier 5 RPM)."""
+    raw = os.getenv("LLM_MIN_INTERVAL_S", "").strip()
+    if not raw:
+        return 0.0
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return 0.0

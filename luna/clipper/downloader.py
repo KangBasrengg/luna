@@ -656,6 +656,8 @@ def download_audio_only(
     video_url: str,
     out_dir: Optional[str] = None,
     progress_hook: Optional[Callable] = None,
+    *,
+    low_bitrate: bool = False,
 ) -> str:
     """Download original-language audio stream only for fast transcription or acoustic scoring."""
     local_path = _resolve_local_path(video_url)
@@ -679,8 +681,13 @@ def download_audio_only(
         if cached_vid:
             return cached_vid
 
+    audio_fmt = (
+        "bestaudio[abr<=70]/worstaudio/bestaudio"
+        if low_bitrate
+        else "bestaudio[format_note*=original]/bestaudio/best"
+    )
     ydl_opts = {
-        "format": "bestaudio[format_note*=original]/bestaudio/best",
+        "format": audio_fmt,
         "format_sort": CLIPPER_FORMAT_SORT,
         "outtmpl": os.path.join(out_dir, "source_%(id)s_audio.%(ext)s"),
         "quiet": True,
@@ -711,7 +718,23 @@ def download_audio_only(
                         break
             return dl_path
 
-    return run_ydl_with_cookie_fallback(ydl_opts, _run_audio)
+    try:
+        return run_ydl_with_cookie_fallback(ydl_opts, _run_audio)
+    except Exception as err:
+        err_msg = str(err)
+        if isinstance(err, ActiveLivestreamError) or "CANCELLED_BY_USER" in err_msg:
+            raise
+        if low_bitrate:
+            fallback_fmt = "bestaudio[ext=m4a]/bestaudio[format_note*=original]/bestaudio/best"
+            label = "low-bitrate audio"
+        elif "403" in err_msg or "forbidden" in err_msg.lower():
+            fallback_fmt = "bestaudio[ext=m4a]/bestaudio/best"
+            label = "audio stream"
+        else:
+            raise
+        print(f"[download/audio] {label} failed ({err}), retrying with fallback m4a/bestaudio", flush=True)
+        fallback_opts = {**ydl_opts, "format": fallback_fmt}
+        return run_ydl_with_cookie_fallback(fallback_opts, _run_audio)
 
 
 def merge_clip_ranges(
@@ -895,6 +918,37 @@ def download_clip_sections(
                 return cand
         return None
 
+    def _probe_section_has_video(path: str) -> bool:
+        """Return True when section file contains a valid non-empty video stream."""
+        if not path or not os.path.isfile(path):
+            return False
+        try:
+            pr = subprocess.run(
+                [
+                    "ffprobe", "-v", "error", "-select_streams", "v:0",
+                    "-show_entries", "stream=codec_type,width,height",
+                    "-of", "json", path,
+                ],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, check=False,
+            )
+        except FileNotFoundError:
+            return True
+        except Exception:
+            return False
+        if pr.returncode != 0:
+            return False
+        try:
+            meta = json.loads(pr.stdout or "{}")
+            for st in (meta.get("streams") or []):
+                if st.get("codec_type") == "video":
+                    w = int(st.get("width") or 0)
+                    h = int(st.get("height") or 0)
+                    if w > 0 and h > 0:
+                        return True
+        except Exception:
+            return False
+        return False
+
     def _probe_section_timing(path: str, req_s: float, req_e: float) -> Tuple[float, float, float]:
         """Return (seek_origin, cover_start, cover_end) using container PTS when -copyts preserved it."""
         fmt_start = 0.0
@@ -939,13 +993,17 @@ def download_clip_sections(
         if cancel_event is not None and cancel_event.is_set():
             raise RuntimeError("CANCELLED_BY_USER")
         sec_stem = os.path.join(out_dir, f"section_{vid}_{fmt}p_{idx:02d}")
-        for ext in (".mkv", ".mp4", ".webm"):
-            old_p = f"{sec_stem}{ext}"
-            if os.path.exists(old_p):
-                try:
-                    os.remove(old_p)
-                except OSError:
-                    pass
+
+        def _cleanup_section_files() -> None:
+            for ext in (".mkv", ".mp4", ".webm"):
+                old_p = f"{sec_stem}{ext}"
+                if os.path.exists(old_p):
+                    try:
+                        os.remove(old_p)
+                    except OSError:
+                        pass
+
+        _cleanup_section_files()
 
         escaped_stem = sec_stem.replace("%", "%%")
         ydl_opts = {
@@ -971,6 +1029,13 @@ def download_clip_sections(
                     if hasattr(ydl, "process_video_result"):
                         ydl.process_video_result(copy.deepcopy(raw_info), download=True)
                         sec_path = _resolve_section_file(sec_stem)
+                        if sec_path and not _probe_section_has_video(sec_path):
+                            print(
+                                f"[download/section] section {idx} shared-url produced video-less file, retrying fresh extract",
+                                flush=True,
+                            )
+                            _cleanup_section_files()
+                            sec_path = None
             except Exception as reuse_err:
                 if cancel_event is not None and cancel_event.is_set():
                     raise RuntimeError("CANCELLED_BY_USER") from reuse_err
@@ -980,13 +1045,8 @@ def download_clip_sections(
         if not sec_path:
             if cancel_event is not None and cancel_event.is_set():
                 raise RuntimeError("CANCELLED_BY_USER")
-            for ext in (".mkv", ".mp4", ".webm"):
-                old_p = f"{sec_stem}{ext}"
-                if os.path.exists(old_p):
-                    try:
-                        os.remove(old_p)
-                    except OSError:
-                        pass
+            _cleanup_section_files()
+
             def _extract_section(cur_opts: Dict) -> None:
                 with create_youtube_dl(cur_opts, ytdlp_mod=yt_dlp) as ydl:
                     info = _normalize_playlist_info(ydl.extract_info(video_url, download=True))
@@ -995,12 +1055,24 @@ def download_clip_sections(
 
             run_ydl_with_cookie_fallback(ydl_opts, _extract_section)
             sec_path = _resolve_section_file(sec_stem)
+            if sec_path and not _probe_section_has_video(sec_path) and "external_downloader_args" in ydl_opts:
+                print(
+                    f"[download/section] section {idx} produced video-less file, retrying without -copyts",
+                    flush=True,
+                )
+                _cleanup_section_files()
+                fallback_opts = {k: v for k, v in ydl_opts.items() if k != "external_downloader_args"}
+                run_ydl_with_cookie_fallback(fallback_opts, _extract_section)
+                sec_path = _resolve_section_file(sec_stem)
 
         if cancel_event is not None and cancel_event.is_set():
             raise RuntimeError("CANCELLED_BY_USER")
 
         if not sec_path:
             raise RuntimeError(f"Section download {idx} produced an empty file")
+        if not _probe_section_has_video(sec_path):
+            _cleanup_section_files()
+            raise RuntimeError(f"Section download {idx} produced no video stream")
 
         origin, cover_start, cover_end = _probe_section_timing(sec_path, rs, re_ts)
         return {

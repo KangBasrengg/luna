@@ -293,10 +293,12 @@ class TestV310ClipperQuality(unittest.TestCase):
         ordered = sorted(picks, key=lambda x: x["start_time"])
         # Strict zero overlap
         self.assertLessEqual(ordered[0]["end_time"], ordered[1]["start_time"])
-        # Both must come from Zone 1 (110..270s), neither promo (0..108s) nor Zone 2 filler (270..600s)
-        for p in ordered:
-            self.assertGreaterEqual(p["start_time"], 110.0)
-            self.assertLessEqual(p["end_time"], 270.0)
+        # Both must come from Story A (115..144s) / Story B (230..259s), neither promo (0..108s) nor deep Zone 2 filler (290..600s)
+        self.assertGreaterEqual(ordered[0]["start_time"], 110.0)
+        self.assertLessEqual(ordered[0]["end_time"], 150.0)
+        self.assertGreaterEqual(ordered[1]["start_time"], 225.0)
+        self.assertLess(ordered[1]["start_time"], 250.0)
+        self.assertLessEqual(ordered[1]["end_time"], 290.0)
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg is required for live streaming audio test")
     def test_streaming_audio_signals_detects_real_ffmpeg_silence_to_burst(self):

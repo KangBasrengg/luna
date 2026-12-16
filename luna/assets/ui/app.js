@@ -3068,6 +3068,8 @@ let highestJobProgress = 0;
 
 function isDownloadProgressRow(key, stage, progressData) {
   if (key === 'download' || key === 'extract') return true;
+  if (key === 'virality' && stage === 'downloading_audio_signals') return true;
+  if (key === 'transcript' && stage === 'extracting_audio') return true;
   if (key === 'ingest') {
     if (activeTaskUsePartial && !(progressData && progressData.download_speed)) {
       return false;
@@ -3362,7 +3364,9 @@ function setTaskStatuses(statusArr, progressData, computedProgressPct) {
         if (newStatus === 'done') {
           amountEl.innerText = txSrc || (currentStage === 'transcript_found' ? 'YouTube Captions' : 'Ready');
         } else if (newStatus === 'running') {
-          amountEl.innerText = currentStage === 'checking_transcript' ? 'Checking...' : 'Transcribing...';
+          amountEl.innerText = currentStage === 'checking_transcript'
+            ? 'Checking...'
+            : (currentStage === 'extracting_audio' ? 'Downloading audio...' : 'Transcribing...');
         }
       } else if (row.key === 'check_sub') {
         if (newStatus === 'done') {
@@ -4921,13 +4925,20 @@ function updateProgressUI(stage, data) {
       stageMainTitle.innerText = 'Transcript ready';
       stageSubTitle.innerText = (pData && pData.stage_detail) || 'YouTube captions extracted';
       setTaskStatusMap({ ingest: 'done', transcript: 'done' }, pData, 0);
+    } else if (stage === 'downloading_audio_signals') {
+      stageMainTitle.innerText = 'Audio Analysis';
+      stageSubTitle.innerText = (pData && pData.stage_detail) || 'Downloading audio for energy & peak analysis';
+      setTaskStatusMap({ ingest: 'done', transcript: 'done', virality: 'running' }, pData, progressPct);
+    } else if (stage === 'extracting_audio') {
+      stageMainTitle.innerText = 'Downloading Audio';
+      stageSubTitle.innerText = (pData && pData.stage_detail) || 'Downloading audio for transcription';
+      setTaskStatusMap({ ingest: 'done', transcript: 'running' }, pData, progressPct);
     } else if (
       stage === 'transcribing' ||
       stage === 'transcribing_groq' ||
       stage === 'transcribing_gemini' ||
       stage === 'transcribing_elevenlabs' ||
       stage === 'transcribing_local' ||
-      stage === 'extracting_audio' ||
       stage === 'uploading'
     ) {
       stageMainTitle.innerText = 'Transcript';

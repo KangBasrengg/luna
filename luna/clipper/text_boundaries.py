@@ -282,12 +282,14 @@ def refine_clip_segment_bounds(
     soft_max_s: float = 75.0,
     window_start: int = 0,
     window_stop: Optional[int] = None,
+    peak_idx: Optional[int] = None,
 ) -> Tuple[int, int]:
     """Snap [first, last] cleanly to natural sentence starts and complete non-hanging endings.
 
     Prevents starting on leftover 1-2 word tails ('harusnya.') or mid-clause connectors, and
     prevents ending mid-question, on short setup responses ('Oke.', 'Semenit.'), or right before
-    a tightly attached continuation ('Tapi...', 'Karena...', 'Makanya...'), while honoring soft_max_s.
+    a tightly attached continuation ('Tapi...', 'Karena...', 'Makanya...'), while honoring
+    soft_max_s and preserving peak_idx inside [first, last].
     """
     n = len(segments)
     if n == 0:
@@ -296,6 +298,16 @@ def refine_clip_segment_bounds(
     hi_bound = min(n - 1, (int(window_stop) - 1) if window_stop is not None else (n - 1))
     first = max(lo_bound, min(hi_bound, int(first)))
     last = max(first, min(hi_bound, int(last)))
+    orig_last = last
+    eff_peak: Optional[int] = None
+    if peak_idx is not None:
+        try:
+            pk = int(peak_idx)
+            if first <= pk <= last:
+                eff_peak = pk
+        except (TypeError, ValueError):
+            pass
+    min_keep_last = min(eff_peak + 1, orig_last) if eff_peak is not None else first
 
     def _span(a: int, b: int) -> float:
         return float(segments[b]["end"]) - float(segments[a]["start"])
@@ -345,7 +357,7 @@ def refine_clip_segment_bounds(
         prev_txt = str(segments[first - 1].get("text") or "") if first > 0 else ""
         prev_gap = _gap_before(first)
         if is_orphan_tail_fragment(cur_txt):
-            if first + 1 <= last and _span(first + 1, last) >= min_s * 0.85:
+            if (eff_peak is None or first + 1 <= eff_peak) and first + 1 <= last and _span(first + 1, last) >= min_s * 0.85:
                 first += 1
                 continue
         if has_punctuation and has_weak_opening(cur_txt, prev_txt, prev_gap):
@@ -365,7 +377,7 @@ def refine_clip_segment_bounds(
             if stepped_back:
                 break
             # Otherwise advance 1 segment if it lands cleanly and keeps length healthy
-            if first + 1 <= last and _span(first + 1, last) >= min_s:
+            if (eff_peak is None or first + 1 <= eff_peak) and first + 1 <= last and _span(first + 1, last) >= min_s:
                 nxt_txt = str(segments[first + 1].get("text") or "")
                 if not has_weak_opening(nxt_txt, cur_txt, _gap_after(first)):
                     first += 1
@@ -373,8 +385,22 @@ def refine_clip_segment_bounds(
         break
 
     # 2. Enforce soft_max_s upper ceiling without blind mid-sentence cuts
-    if _span(first, last) > soft_max_s:
-        fits = [i for i in range(first, last + 1) if _span(first, i) <= soft_max_s]
+    was_over_soft_max = _span(first, last) > soft_max_s
+    if was_over_soft_max:
+        if eff_peak is not None:
+            min_end = max(first, min_keep_last)
+            fits = [i for i in range(min_end, last + 1) if _span(first, i) <= soft_max_s]
+            if not fits:
+                fits = [i for i in range(max(first, eff_peak), last + 1) if _span(first, i) <= soft_max_s]
+            if not fits:
+                print(
+                    f"[boundaries] peak_idx={eff_peak} exceeds soft_max_s={soft_max_s:.1f}s "
+                    f"from first={first}; falling back",
+                    flush=True,
+                )
+                fits = [i for i in range(first, last + 1) if _span(first, i) <= soft_max_s]
+        else:
+            fits = [i for i in range(first, last + 1) if _span(first, i) <= soft_max_s]
         clean_fits = [i for i in fits if not _is_bad_end(i)]
         target_clean = [i for i in clean_fits if _span(first, i) <= target_max_s and _span(first, i) >= min_s]
         if target_clean:
@@ -403,15 +429,22 @@ def refine_clip_segment_bounds(
         else:
             break
 
-    # If still bad at the upper ceiling, trim back to the nearest complete non-question sentence >= min_s
-    if _is_bad_end(last):
-        for back_idx in range(last - 1, first - 1, -1):
+    # Normal path: keep extension position without trimming back past orig_last / peak.
+    # Over-ceiling path: trim back only while respecting min_s and peak invariant.
+    if was_over_soft_max and _is_bad_end(last):
+        min_trim = max(first, min_keep_last)
+        for back_idx in range(last - 1, min_trim - 1, -1):
             if _span(first, back_idx) < min_s:
                 break
             if not _is_bad_end(back_idx):
                 last = back_idx
                 break
 
+    if eff_peak is not None and not (first <= eff_peak <= last):
+        print(
+            f"[boundaries] peak_idx={eff_peak} fell outside refined [{first}, {last}]",
+            flush=True,
+        )
     return first, last
 
 

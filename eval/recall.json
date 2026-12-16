@@ -1,0 +1,71 @@
+[
+  {
+    "id": "edu-timothy-1",
+    "video": "https://youtu.be/Y7nVC232N5U",
+    "num_clips": 10,
+    "moments": [
+      {"start": 0.0, "end": 30.0, "note": "Ngaca ke diri sendiri, nilai diri & tanggung jawab"},
+      {"start": 92.0, "end": 127.0, "note": "Pendidikan kunci ngurangin kemiskinan & kejahatan"},
+      {"start": 267.0, "end": 302.0, "note": "Kekacauan jadi celah buat maju lebih jauh"},
+      {"start": 364.0, "end": 399.0, "note": "Keputusan kecil jadi jalan ke peluang gede"},
+      {"start": 540.0, "end": 575.0, "note": "Kesadaran diri & mindset hadapi tantangan hidup"},
+      {"start": 628.0, "end": 663.0, "note": "Hidup berubah kalau berani lawan takut & action"},
+      {"start": 821.0, "end": 856.0, "note": "Ngatasi rasa takut wajib biar sukses"},
+      {"start": 911.0, "end": 946.0, "note": "Tahun 2025 momen emas nambah cuan"},
+      {"start": 1089.0, "end": 1124.0, "note": "Strategi Napoleon Bonaparte & pendidikan"},
+      {"start": 1166.0, "end": 1201.0, "note": "Ubah dunia lewat pendidikan"}
+    ]
+  },
+  {
+    "id": "pod-ferry",
+    "video": "https://youtu.be/gWVKBso3zjM",
+    "num_clips": 10,
+    "moments": [
+      {"start": 140.0, "end": 175.0, "note": "Kopi 80rb Viral"},
+      {"start": 476.0, "end": 511.0, "note": "Pendidikan adalah scam?"},
+      {"start": 1139.0, "end": 1174.0, "note": "Motong content jadi out of context"},
+      {"start": 1420.0, "end": 1455.0, "note": "Kenapa Academy Crypto 17jt"},
+      {"start": 1645.0, "end": 1680.0, "note": "Digital Asset"},
+      {"start": 1735.0, "end": 1770.0, "note": "Persona Timothy Ronald"},
+      {"start": 1938.0, "end": 1973.0, "note": "Raymond Chin"},
+      {"start": 2058.0, "end": 2093.0, "note": "Moment evaluasi"},
+      {"start": 2150.0, "end": 2185.0, "note": "Crypto"},
+      {"start": 2275.0, "end": 2310.0, "note": "Fundamental Ekonomi"},
+      {"start": 2680.0, "end": 2715.0, "note": "Bitcoin pengganti mata uang"}
+    ]
+  },
+  {
+    "id": "pod-komedi",
+    "video": "https://youtu.be/pqN2k-dxRh4",
+    "num_clips": 10,
+    "moments": [
+      {"start": 561.0, "end": 596.0, "note": "Kamal ngegas gak takut, Dr. Tirta ngegas kayak beneran"},
+      {"start": 892.0, "end": 950.0, "note": "Bikin ngakak parah sampai nangis (Kamal)"},
+      {"start": 1000.0, "end": 1035.0, "note": "Kamal astaga ngakak"},
+      {"start": 1070.0, "end": 1105.0, "note": "Anjir liar tanpa sensor"},
+      {"start": 1682.0, "end": 1717.0, "note": "Ngakak banget baby gshock"},
+      {"start": 1994.0, "end": 2029.0, "note": "Ngakak gak udah-udah"},
+      {"start": 2043.0, "end": 2078.0, "note": "Bersyukur banget"},
+      {"start": 2089.0, "end": 2124.0, "note": "Boleeeee lucu banget dok"},
+      {"start": 2510.0, "end": 2545.0, "note": "Jingan jingan jingan"},
+      {"start": 2576.0, "end": 2611.0, "note": "Lebih bahaya mana rokok atau vape"},
+      {"start": 3495.0, "end": 3530.0, "note": "Ngakak banget satuin Kamal dan Dr. Tirta"},
+      {"start": 3565.0, "end": 3600.0, "note": "Ya Allah ngakak"}
+    ]
+  },
+  {
+    "id": "game-windah-1",
+    "video": "https://www.youtube.com/live/nUFVVu8qVw8",
+    "num_clips": 8,
+    "moments": [
+      {"start": 429.0, "end": 464.0, "note": "Ngeselin banget ketawa lu bang"},
+      {"start": 708.0, "end": 743.0, "note": "Mood banget sumpah"},
+      {"start": 777.0, "end": 812.0, "note": "Tadi larinya ga secepet itu pohon"},
+      {"start": 866.0, "end": 901.0, "note": "Yaelah"},
+      {"start": 1246.0, "end": 1281.0, "note": "Aman disini gaes - famous last words"},
+      {"start": 1340.0, "end": 1375.0, "note": "Bukannya emosi malah kocak lucu banget"},
+      {"start": 1417.0, "end": 1456.0, "note": "Lah loh lah di ulti terus ngakak"},
+      {"start": 1884.0, "end": 1919.0, "note": "Bangke dirobek dong topinya"}
+    ]
+  }
+]

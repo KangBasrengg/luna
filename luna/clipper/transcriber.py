@@ -28,10 +28,10 @@ from .config import (
     gemini_model,
     local_output_dir,
     local_whisper_device,
-    local_whisper_model,
     local_whisper_vad_filter,
     local_whisper_vad_parameters,
     require_gemini_key,
+    resolve_local_whisper_model,
     transcribe_provider,
 )
 
@@ -1773,7 +1773,8 @@ def _run_whisper(
     cancel_event: Optional[threading.Event],
 ) -> Dict:
     compute_type = "float16" if device == "cuda" else "int8"
-    whisper_model_name = local_whisper_model()
+    total_dur, windows = _whisper_windows(media_path)
+    whisper_model_name = resolve_local_whisper_model(duration_s=total_dur, device=device)
     print(f"[transcribe/local] faster-whisper model={whisper_model_name} device={device}", flush=True)
 
     model = whisper_model_cls(whisper_model_name, device=device, compute_type=compute_type)
@@ -1790,7 +1791,6 @@ def _run_whisper(
     else:
         transcribe_kwargs["vad_filter"] = False
 
-    total_dur, windows = _whisper_windows(media_path)
     if len(windows) > 1:
         print(f"[transcribe/local] transcribing {len(windows)} windows of {WHISPER_CHUNK_SECONDS}s", flush=True)
 
@@ -1817,6 +1817,7 @@ def _run_whisper(
             segments_iter, info = model.transcribe(audio=audio, **transcribe_kwargs)
             window_dur = float(getattr(info, "duration", 0.0) or 0.0)
             total_dur = total_dur or window_dur
+            chunk_segs = 0
             for s in segments_iter:
                 if cancel_event is not None and cancel_event.is_set():
                     raise RuntimeError("CANCELLED_BY_USER")
@@ -1837,6 +1838,20 @@ def _run_whisper(
                     "end": round(max(seg_start + 0.05, seg_end), 3),
                     "text": (s.text or "").strip(),
                 })
+                chunk_segs += 1
+            if transcribe_kwargs.get("language") is None:
+                det_lang = str(getattr(info, "language", "") or "").strip()
+                try:
+                    det_prob = float(getattr(info, "language_probability", 1.0) or 0.0)
+                except (TypeError, ValueError):
+                    det_prob = 0.0
+                if det_lang and (chunk_segs > 0 or det_prob >= 0.4):
+                    transcribe_kwargs["language"] = det_lang
+                    if len(windows) > 1:
+                        print(
+                            f"[transcribe/local] locked auto-detected language={det_lang} for remaining windows",
+                            flush=True,
+                        )
             duration = max(duration, offset + window_dur)
             if audio != media_path:
                 os.remove(audio)

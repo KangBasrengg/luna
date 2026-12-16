@@ -12,6 +12,7 @@ that is not in the video. Long transcripts go to the model in windows.
 """
 import bisect
 import concurrent.futures
+import hashlib
 import json
 import math
 import os
@@ -20,8 +21,14 @@ import threading
 import time
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
-from .config import clip_language as cfg_clip_language, llm_provider, normalize_clip_language
-from .llm import GeminiFallbackExhaustedError, call_llm
+from .config import (
+    clip_language as cfg_clip_language,
+    llm_concurrency,
+    llm_provider,
+    local_output_dir,
+    normalize_clip_language,
+)
+from .llm import GeminiFallbackExhaustedError, call_llm, get_last_llm_meta
 from .local_scorer import (
     _collect_reaction_events,
     _extract_focus_terms,
@@ -45,11 +52,14 @@ SOFT_MAX_CLIP_SECONDS = 75.0
 DEFAULT_AUTO_MIN_CLIP_SECONDS = 20.0
 DEFAULT_AUTO_MAX_CLIP_SECONDS = 70.0
 SOFT_GRACE_SECONDS = 8.0
-WINDOW_CHARS = 16_000
+WINDOW_CHARS = 40_000
+MAX_WINDOW_CHARS = 100_000
+MAX_STAGE1_WINDOWS = 12
 WINDOW_OVERLAP_SEGMENTS = 16
 ATTEMPTS = 3
 LEAD_IN = 0.15
 TAIL_OUT = 0.35
+_STAGE1_CACHE_TTL_S = 30 * 86400
 
 _REACTION_LABELS: Dict[str, str] = {
     "laugh": "LAUGH",
@@ -66,7 +76,7 @@ Cues you may see:
 - `[AUDIO SURGE]`: sudden vocal intensity jump or silence-to-burst moment
 - `--- [TOPIC SHIFT] ---` / `--- [CHAPTER: ...] ---`: topic or chapter transition
 
-Pick {count} distinct viral-potential clips spread across this section (return at least {target} non-overlapping clips whenever the section is long enough). Focus on MOMENTS that hook scrolling strangers:
+Pick between {min_count} and {count} distinct viral-potential clips from this section (cluster picks tightly wherever strong moments happen back-to-back; do NOT spread picks evenly across quiet stretches; a later ranking pass will select the final cut). Focus on MOMENTS that hook scrolling strangers:
 - High-retention priority: unfiltered emotional reactions, funny banter/punchlines, bold hot takes, heated debates/conflict, surprising confessions, plot twists, tense gaming climaxes/fails, or vivid stories. Insights belong ONLY when anchored by a sharp hook and unexpected payoff (never dry lectures).
 - Strictly REJECT: boring greetings/intros (especially 0:00-0:45 channel plugs or "welcome back"), sponsor reads, promo codes, "like & subscribe" reminders, or bland summaries.
 - Open immediately on a hook, tension line, provocative question, or story turn (skip dead throat-clearing preamble).
@@ -74,12 +84,12 @@ Pick {count} distinct viral-potential clips spread across this section (return a
 - Match duration naturally to the moment within {low:.0f} to {high:.0f} seconds (hard min {min_s:.0f}s; soft cap {soft_high:.0f}s strictly to finish a punchline cleanly). Let snappy punchlines stay concise (20-35s) and full stories play out naturally (40-70s) without artificial padding.
 {strategy_instruction}- Does not overlap another clip you pick.
 {focus_instruction}
-Score each clip honestly using four 0-25 sub-scores (`hook_score` first 3s scroll-stop power, `emotion_score` reaction/humor/tension/stakes, `payoff_score` strong resolution/twist, `standalone_score` understandable to a total stranger) and set `"score"` to their sum (0-100).
+Score each clip honestly from 0 to 100 based on scroll-stopping hook, emotional/comedic impact, payoff, and standalone clarity.
 Set `"standalone": false` if a stranger needs prior video context to understand it, and `"story_complete": false` if it cuts off mid-explanation or before the payoff.
 {language_instruction}
 {context_header}
 Answer with JSON only, in this shape:
-{{"clips": [{{"first": <segment number>, "last": <segment number>, "peak": <optional climax segment number inside clip>, "moment_type": "<story|punchline|hot_take|conflict|revelation|climax|insight>", "hook_score": <0-25>, "emotion_score": <0-25>, "payoff_score": <0-25>, "standalone_score": <0-25>, "score": <0-100>, "title": "...", "caption": "...", "hook_opening": "<brief reason first 3s hooks viewer>", "payoff_closing": "<how clip lands/resolves cleanly>", "standalone": true, "story_complete": true}}]}}
+{{"clips": [{{"first": <segment number>, "last": <segment number>, "peak": <optional climax segment number inside clip>, "moment_type": "<story|punchline|hot_take|conflict|revelation|climax|insight>", "score": <0-100>, "title": "...", "standalone": true, "story_complete": true}}]}}
 
 Transcript:
 {lines}
@@ -94,7 +104,7 @@ Pick {ask} NEW distinct viral moments from the unused parts of the transcript (e
 {strategy_instruction}{focus_instruction}{language_instruction}
 
 Answer with JSON only, in this shape:
-{{"clips": [{{"first": <segment number>, "last": <segment number>, "peak": <optional climax segment number inside clip>, "moment_type": "<story|punchline|hot_take|conflict|revelation|climax|insight>", "hook_score": <0-25>, "emotion_score": <0-25>, "payoff_score": <0-25>, "standalone_score": <0-25>, "score": <0-100>, "title": "...", "caption": "...", "hook_opening": "...", "payoff_closing": "...", "standalone": true, "story_complete": true}}]}}
+{{"clips": [{{"first": <segment number>, "last": <segment number>, "peak": <optional climax segment number inside clip>, "moment_type": "<story|punchline|hot_take|conflict|revelation|climax|insight>", "score": <0-100>, "title": "...", "standalone": true, "story_complete": true}}]}}
 
 Transcript:
 {lines}
@@ -106,7 +116,8 @@ Select up to {num_clips} BEST, non-overlapping, diverse viral clips from the can
 Rules:
 - Read EVERY candidate's actual `transcript` text carefully. Judge by the real spoken words and audience signals (`replayed_pct`, `reactions`, `audio_peak`), NEVER blindly trust Stage 1 titles or scores.
 - Prioritize irresistible opening hooks (strong first 1-2 lines), genuine emotion/humor/conflict/twists, high stakes, and complete satisfying endings.
-- Ruthlessly drop candidates whose `transcript` turns out to be dull filler, slow small-talk, sponsor/promo plugs, generic channel intros, or cuts off before the payoff.
+- Ruthlessly drop candidates whose `transcript` turns out to be dull filler, slow small-talk, sponsor/promo plugs, or generic channel intros.
+- `needs_context` and `may_cut_early` are mild negatives, not grounds for rejection; raw reactions and hot takes often need context. Cut-off endings are fixed later by the boundary polish step, so judge the moment, not the ending.
 - Notice `source="audience_peak"` candidates are high-retention spikes detected directly from viewer replays/reactions: promote them if the transcript proves a real viral moment, or reject them if it is an ad/intro.
 - Maximize variety: avoid picking two clips covering the same repeated point unless no better distinct moments remain.
 {focus_rule}{language_instruction}
@@ -131,7 +142,7 @@ Rules:
 {language_instruction}
 
 Answer with JSON only:
-{{"clips": [{{"first": <segment number>, "last": <segment number>, "peak": <optional climax segment number>, "score": <0-100>, "title": "...", "caption": "...", "hook_opening": "...", "payoff_closing": "...", "standalone": true, "story_complete": true}}]}}
+{{"clips": [{{"first": <segment number>, "last": <segment number>, "peak": <optional climax segment number>, "moment_type": "<story|punchline|hot_take|conflict|revelation|climax|insight>", "score": <0-100>, "title": "...", "standalone": true, "story_complete": true}}]}}
 
 Unused Transcript Excerpts:
 {lines}
@@ -151,6 +162,7 @@ Your ONLY job is to tighten or extend `first` and `last` so EVERY clip opens on 
 2. ENDING (`last`): If `[CLIP]` ends mid-explanation, on an unanswered question, on a short setup ("Oke.", "Semenit."), or right before `[AFTER]` delivers the "tapi/karena/makanya/but/because" payoff or punchline, extend `last` into `[AFTER]` until the speaker genuinely lands the point.
 3. DURATION: Keep each clip between {low:.0f}s and {high:.0f}s (allowing up to {soft_high:.0f}s soft tolerance strictly so the final sentence/punchline completes naturally). Do not make clips shorter than {min_s:.0f}s.
 4. Keep `first` and `last` strictly within the segment numbers shown for that clip. If the existing bounds are already crisp and complete, return the exact same `first` and `last`.
+5. Lines marked with `<-- PEAK` are the clip climax: do not move the bounds so that the PEAK line leaves the clip, and keep 1-2 lines after it.
 
 Answer with JSON only:
 {{"polished": [{{"id": <clip id>, "first": <int>, "last": <int>}}]}}
@@ -213,12 +225,11 @@ def clean_caption(caption: Optional[str]) -> str:
 
 
 def _windows(segments: List[Dict]) -> List[range]:
-    """Split segment indexes into focused windows (adaptive up to 32k on multi-hour VODs), overlapping cleanly."""
+    """Split segment indexes into large 64k-100k windows capped near MAX_STAGE1_WINDOWS, overlapping cleanly."""
     total_chars = sum(len(str(s.get("text") or "")) + 20 for s in segments)
-    win_chars = (
-        min(32_000, max(WINDOW_CHARS, math.ceil(total_chars / 6)))
-        if total_chars > 96_000
-        else WINDOW_CHARS
+    win_chars = max(
+        WINDOW_CHARS,
+        min(MAX_WINDOW_CHARS, math.ceil(total_chars / MAX_STAGE1_WINDOWS)),
     )
     windows: List[range] = []
     start = 0
@@ -234,23 +245,67 @@ def _windows(segments: List[Dict]) -> List[range]:
     return windows
 
 
+def _salvage_truncated_clips(raw: str, start_idx: int) -> List[Dict]:
+    """Salvage complete clip objects from a truncated JSON response containing 'clips': [...]."""
+    sub = raw[start_idx:]
+    m = re.search(r'"clips"\s*:\s*\[', sub)
+    if not m:
+        return []
+    pos = start_idx + m.end()
+    decoder = json.JSONDecoder()
+    salvaged: List[Dict] = []
+    n = len(raw)
+    while pos < n:
+        while pos < n and raw[pos] in " \t\r\n,":
+            pos += 1
+        if pos >= n or raw[pos] == "]":
+            break
+        try:
+            obj, next_pos = decoder.raw_decode(raw, pos)
+        except json.JSONDecodeError:
+            break
+        if isinstance(obj, dict):
+            salvaged.append(obj)
+        pos = next_pos
+    return salvaged
+
+
 def _parse(raw: str) -> List[Dict]:
-    """Read the model's JSON, tolerating code fences or text around it."""
+    """Read the model's JSON, tolerating code fences, surrounding prose, or truncated tail clips."""
     first, last = raw.find("{"), raw.rfind("}")
-    if first < 0 or last < first:
+    if first < 0:
         raise ValueError(f"no JSON object in the reply: {raw[:200]!r}")
-    clips = json.loads(raw[first:last + 1]).get("clips")
-    if not isinstance(clips, list):
-        raise ValueError("the reply has no clips list")
-    return [c for c in clips if isinstance(c, dict)]
+    if last >= first:
+        try:
+            clips = json.loads(raw[first:last + 1]).get("clips")
+        except json.JSONDecodeError as exc:
+            salvaged = _salvage_truncated_clips(raw, first)
+            if salvaged:
+                print(
+                    f"[highlights] salvaged {len(salvaged)} complete clip(s) from truncated JSON response",
+                    flush=True,
+                )
+                return salvaged
+            raise ValueError(f"malformed JSON in the reply: {exc}") from exc
+        if not isinstance(clips, list):
+            raise ValueError("the reply has no clips list")
+        return [c for c in clips if isinstance(c, dict)]
+    salvaged = _salvage_truncated_clips(raw, first)
+    if salvaged:
+        print(
+            f"[highlights] salvaged {len(salvaged)} complete clip(s) from truncated JSON response",
+            flush=True,
+        )
+        return salvaged
+    raise ValueError(f"incomplete JSON object in the reply: {raw[:200]!r}")
 
 
-def call_highlight_api(
+def _call_highlight_api_with_raw(
     prompt: str,
     llm_fn: LLMFn = call_llm,
     cancel_event: Optional[threading.Event] = None,
-) -> List[Dict]:
-    """Ask the model, retrying parse/transient issues without multiplying full Gemini fallback cascades."""
+) -> Tuple[List[Dict], str]:
+    """Ask the model and return (parsed_clips, raw_text), retrying parse/transient issues without multiplying cascades."""
     error: Optional[Exception] = None
     for attempt in range(ATTEMPTS):
         if cancel_event is not None and cancel_event.is_set():
@@ -259,7 +314,7 @@ def call_highlight_api(
             time.sleep(2 * attempt)
         try:
             raw = llm_fn(prompt, cancel_event=cancel_event) if llm_fn is call_llm else llm_fn(prompt)
-            return _parse(raw)
+            return _parse(raw), raw
         except GeminiFallbackExhaustedError as e:
             # All Gemini fallback models already failed; do not multiply the entire cascade by ATTEMPTS.
             print(f"[highlights] Gemini fallback cascade exhausted: {e}", flush=True)
@@ -270,6 +325,110 @@ def call_highlight_api(
             error = e
             print(f"[highlights] attempt {attempt + 1}/{ATTEMPTS} failed: {e}", flush=True)
     raise RuntimeError(f"The AI model could not pick clips: {error}")
+
+
+def call_highlight_api(
+    prompt: str,
+    llm_fn: LLMFn = call_llm,
+    cancel_event: Optional[threading.Event] = None,
+) -> List[Dict]:
+    """Ask the model, retrying parse/transient issues without multiplying full Gemini fallback cascades."""
+    clips, _raw = _call_highlight_api_with_raw(prompt, llm_fn=llm_fn, cancel_event=cancel_event)
+    return clips
+
+
+def _sleep_cancelable(seconds: float, cancel_event: Optional[threading.Event] = None) -> None:
+    if seconds <= 0.0:
+        return
+    if cancel_event is None:
+        time.sleep(seconds)
+        return
+    deadline = time.monotonic() + seconds
+    while True:
+        if cancel_event.is_set():
+            raise RuntimeError("CANCELLED_BY_USER")
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            break
+        time.sleep(min(0.25, rem))
+
+
+def _resolve_stage1_cache_dir(stage1_cache_dir: Optional[str], resolved_llm_fn: LLMFn) -> Optional[str]:
+    if stage1_cache_dir is not None:
+        return stage1_cache_dir or None
+    if resolved_llm_fn is call_llm and os.getenv("LUNA_STAGE1_CACHE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    ):
+        return os.path.join(local_output_dir(), "llm_cache", "stage1")
+    return None
+
+
+def _read_stage1_cache(cache_dir: Optional[str], cache_key: str) -> Optional[Tuple[List[Dict], Dict]]:
+    if not cache_dir:
+        return None
+    path = os.path.join(cache_dir, f"{cache_key}.json")
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            payload = json.load(f)
+        created_at = float(payload.get("created_at", 0.0))
+        if created_at <= 0.0 or (time.time() - created_at) > _STAGE1_CACHE_TTL_S:
+            return None
+        if str(payload.get("finish_reason") or "").upper() == "MAX_TOKENS":
+            return None
+        raw_text = payload.get("raw_text")
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            return None
+        clips = _parse(raw_text)
+        meta = {
+            "model_used": payload.get("model_used"),
+            "finish_reason": payload.get("finish_reason"),
+            "output_tokens": payload.get("output_tokens"),
+            "thoughts_tokens": payload.get("thoughts_tokens"),
+        }
+        return clips, meta
+    except Exception:
+        return None
+
+
+def _write_stage1_cache(cache_dir: Optional[str], cache_key: str, raw_text: str, meta: Dict) -> None:
+    if (
+        not cache_dir
+        or not isinstance(raw_text, str)
+        or not raw_text.strip()
+        or str(meta.get("finish_reason") or "").upper() == "MAX_TOKENS"
+    ):
+        return
+    tmp_path = None
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+        dest = os.path.join(cache_dir, f"{cache_key}.json")
+        tmp_path = f"{dest}.{os.getpid()}.{threading.get_ident()}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "created_at": time.time(),
+                    "model_used": meta.get("model_used"),
+                    "finish_reason": meta.get("finish_reason"),
+                    "output_tokens": meta.get("output_tokens"),
+                    "thoughts_tokens": meta.get("thoughts_tokens"),
+                    "raw_text": raw_text,
+                },
+                f,
+                ensure_ascii=False,
+            )
+        os.replace(tmp_path, dest)
+    except Exception as cache_err:
+        print(f"[highlights/cache] failed writing Stage 1 cache: {cache_err}", flush=True)
+        if tmp_path and os.path.isfile(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 def _has_llm_credentials() -> bool:
@@ -362,9 +521,6 @@ def _to_highlight(
     soft_max_s: float = SOFT_MAX_CLIP_SECONDS,
 ) -> Optional[Dict]:
     """Turn segment numbers into a clip on segment boundaries, inside the length limits."""
-    if not allow_incomplete:
-        if _is_explicit_false(clip.get("standalone")) or _is_explicit_false(clip.get("story_complete")):
-            return None
     try:
         first, last = int(clip["first"]), int(clip["last"])
     except (KeyError, TypeError, ValueError):
@@ -372,6 +528,14 @@ def _to_highlight(
     first, last = max(first, window.start), min(last, window.stop - 1)
     if first > last:
         return None
+    raw_peak_idx: Optional[int] = None
+    if clip.get("peak") is not None:
+        try:
+            pk_cand = int(clip["peak"])
+            if first <= pk_cand <= last:
+                raw_peak_idx = pk_cand
+        except (TypeError, ValueError):
+            pass
     # Snap start/end to clean complete sentences, avoiding mid-question/hanging cuts and blind chops.
     first, last = refine_clip_segment_bounds(
         segments,
@@ -382,7 +546,13 @@ def _to_highlight(
         soft_max_s=soft_max_s,
         window_start=window.start,
         window_stop=window.stop,
+        peak_idx=raw_peak_idx,
     )
+    if raw_peak_idx is not None and not (first <= raw_peak_idx <= last):
+        print(
+            f"[highlights] peak_idx={raw_peak_idx} forced outside [{first}, {last}] during boundary refine",
+            flush=True,
+        )
     # A little air around the words so the first and last syllables are not clipped,
     # while skipping clamp if neighbouring auto-captions intentionally overlap.
     start = max(0.0, segments[first]["start"] - LEAD_IN)
@@ -408,6 +578,12 @@ def _to_highlight(
             score = max(0, min(100, int(round(float(clip.get("score", 50))))))
         except (TypeError, ValueError):
             score = 50
+    standalone_false = _is_explicit_false(clip.get("standalone"))
+    incomplete_false = _is_explicit_false(clip.get("story_complete"))
+    if standalone_false:
+        score = max(0, score - 8)
+    if incomplete_false:
+        score = max(0, score - 8)
     heat = _heatmap_max(heatmap, start, end)
 
     peak_time = _heatmap_peak_time(heatmap, start, end) if content_type == "gaming" else None
@@ -421,10 +597,18 @@ def _to_highlight(
     if peak_time is None:
         peak_time = round(max(start, min(max(start, end - 5.0), start + (end - start) * 0.62)), 2)
 
+    if raw_peak_idx is not None and first <= raw_peak_idx <= last:
+        resolved_peak_idx = raw_peak_idx
+    else:
+        resolved_peak_idx = min(
+            range(first, last + 1),
+            key=lambda i: abs(0.5 * (float(segments[i]["start"]) + float(segments[i]["end"])) - float(peak_time)),
+        )
+
     title = clean_caption(clip.get("title")) or "Highlight"
     open_txt = " ".join(str(segments[i]["text"]) for i in range(first, min(last + 1, first + 2)))[:220]
     close_txt = " ".join(str(segments[i]["text"]) for i in range(max(first, last - 1), last + 1))[:220]
-    full_txt = " ".join(str(segments[i]["text"]) for i in range(first, last + 1)).strip()[:750]
+    full_txt = " ".join(str(segments[i]["text"]) for i in range(first, last + 1)).strip()[:2500]
     moment_type = str(clip.get("moment_type") or "").strip()[:32]
     return {
         "start_time": round(start, 2),
@@ -436,12 +620,15 @@ def _to_highlight(
         "caption": clean_caption(clip.get("caption")) or title,
         "_first_idx": first,
         "_last_idx": last,
+        "_peak_idx": resolved_peak_idx,
         "_hook_opening": clean_caption(clip.get("hook_opening"))[:180],
         "_payoff_closing": clean_caption(clip.get("payoff_closing"))[:180],
         "_opening_text": open_txt,
         "_closing_text": close_txt,
         "_full_text": full_txt,
         "_moment_type": moment_type,
+        "_standalone": not standalone_false,
+        "_story_complete": not incomplete_false,
     }
 
 
@@ -552,6 +739,54 @@ def _strip_internal_fields(items: List[Dict]) -> List[Dict]:
     return [{k: v for k, v in h.items() if not str(k).startswith("_")} for h in items]
 
 
+def _trace_entries(items: Optional[List[Dict]]) -> List[Tuple[float, float, Optional[int]]]:
+    return [
+        (round(float(h["start_time"]), 3), round(float(h["end_time"]), 3), h.get("score"))
+        for h in (items or ())
+    ]
+
+
+def _raw_clip_to_trace(clip: Dict, segments: List[Dict], window: range) -> Optional[Tuple[float, float, Optional[int]]]:
+    if not isinstance(clip, dict) or not segments:
+        return None
+    n = len(segments)
+    lo_bound = max(0, int(window.start))
+    hi_bound = min(n - 1, int(window.stop) - 1)
+    try:
+        first = int(clip["first"])
+        last = int(clip["last"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    first = max(lo_bound, min(hi_bound, first))
+    last = max(first, min(hi_bound, last))
+    score_val = clip.get("score")
+    try:
+        score = max(0, min(100, int(round(float(score_val))))) if score_val is not None else None
+    except (TypeError, ValueError):
+        score = None
+    return (round(float(segments[first]["start"]), 3), round(float(segments[last]["end"]), 3), score)
+
+
+def _compute_coverage_pct(ok_windows: List[range], segments: List[Dict], duration: float) -> float:
+    if not ok_windows or not segments or duration <= 0.0:
+        return 0.0
+    spans = sorted(
+        (float(segments[w.start]["start"]), float(segments[w.stop - 1]["end"]))
+        for w in ok_windows
+        if w.stop > w.start
+    )
+    if not spans:
+        return 0.0
+    merged: List[List[float]] = [[spans[0][0], spans[0][1]]]
+    for s_t, e_t in spans[1:]:
+        if s_t <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], e_t)
+        else:
+            merged.append([s_t, e_t])
+    covered = sum(max(0.0, e_t - s_t) for s_t, e_t in merged)
+    return round(min(100.0, 100.0 * covered / duration), 2)
+
+
 def _global_rank_candidates(
     candidates: List[Dict],
     *,
@@ -564,15 +799,19 @@ def _global_rank_candidates(
     video_title: str = "",
     reaction_tags_by_seg: Optional[Dict[int, List[str]]] = None,
     audio_surge_segs: Optional[Set[int]] = None,
+    trace_out: Optional[Dict] = None,
 ) -> List[Dict]:
     """Stage 2 Head-Editor ranking across all candidates reading full clip transcripts and signals."""
     if len(candidates) <= 1:
+        if trace_out is not None:
+            trace_out["stage2_pool"] = _trace_entries(candidates)
+            trace_out["stage2_selected"] = _trace_entries(candidates)
         return candidates
     if cancel_event is not None and cancel_event.is_set():
         raise RuntimeError("CANCELLED_BY_USER")
 
     sorted_cands = sorted(candidates, key=lambda h: h["score"], reverse=True)
-    pool_limit = max(20, num_clips * 3)
+    pool_limit = min(40, max(24, num_clips * 4))
     pool = sorted_cands[:pool_limit]
     # Keep signal-anchored safety-net candidates visible to Stage 2 even when pool is full.
     pool_ids = {id(c) for c in pool}
@@ -580,6 +819,8 @@ def _global_rank_candidates(
         if extra.get("_from_signal_anchor") and id(extra) not in pool_ids and len(pool) < pool_limit + 3:
             pool.append(extra)
             pool_ids.add(id(extra))
+    if trace_out is not None:
+        trace_out["stage2_pool"] = _trace_entries(pool)
 
     compact = []
     for cid, h in enumerate(pool):
@@ -601,6 +842,8 @@ def _global_rank_candidates(
         transcript_body = h.get("_full_text") or " ... ".join(
             part for part in (h.get("_opening_text") or "", h.get("_closing_text") or "") if part
         )
+        if len(transcript_body) > 1100:
+            transcript_body = transcript_body[:500] + " [...] " + transcript_body[-600:]
         entry: Dict = {
             "id": cid,
             "time": f"{_format_ts(h['start_time'])}-{_format_ts(h['end_time'])}",
@@ -612,6 +855,10 @@ def _global_rank_candidates(
         }
         if h.get("_moment_type"):
             entry["moment_type"] = h["_moment_type"]
+        if h.get("_standalone") is False:
+            entry["needs_context"] = True
+        if h.get("_story_complete") is False:
+            entry["may_cut_early"] = True
         if h.get("heat_score"):
             entry["replayed_pct"] = h["heat_score"]
         if rx_labels:
@@ -639,11 +886,17 @@ def _global_rank_candidates(
         raw = llm_fn(prompt, cancel_event=cancel_event) if llm_fn is call_llm else llm_fn(prompt)
         first, last_brace = raw.find("{"), raw.rfind("}")
         if first < 0 or last_brace < first:
-            return pool[:num_clips]
+            fallback_res = pool[:num_clips]
+            if trace_out is not None:
+                trace_out["stage2_selected"] = _trace_entries(fallback_res)
+            return fallback_res
         payload = json.loads(raw[first : last_brace + 1])
         selected = payload.get("selected")
         if not isinstance(selected, list) or not selected:
-            return pool[:num_clips]
+            fallback_res = pool[:num_clips]
+            if trace_out is not None:
+                trace_out["stage2_selected"] = _trace_entries(fallback_res)
+            return fallback_res
         reranked: List[Dict] = []
         seen_ids: Set[int] = set()
         for item in selected:
@@ -681,12 +934,17 @@ def _global_rank_candidates(
                         continue
                     reranked.append(dict(cand))
             reranked.sort(key=lambda x: x["score"], reverse=True)
+            if trace_out is not None:
+                trace_out["stage2_selected"] = _trace_entries(reranked)
             return reranked
     except Exception as exc:
         if str(exc) == "CANCELLED_BY_USER":
             raise
         print(f"[highlights/stage2] global rank fallback to stage 1: {exc}", flush=True)
-    return pool[:num_clips]
+    fallback_res = pool[:num_clips]
+    if trace_out is not None:
+        trace_out["stage2_selected"] = _trace_entries(fallback_res)
+    return fallback_res
 
 
 def _rescue_missing_highlights(
@@ -852,6 +1110,7 @@ def _polish_clip_boundaries(
     n = len(segments)
     blocks: List[str] = []
     indexed_bounds: List[Tuple[int, int]] = []
+    peak_idxs: List[Optional[int]] = []
     for cid, h in enumerate(highlights):
         orig_first = h.get("_first_idx")
         orig_last = h.get("_last_idx")
@@ -865,6 +1124,23 @@ def _polish_clip_boundaries(
         orig_last = max(orig_first, min(n - 1, int(orig_last)))
         indexed_bounds.append((orig_first, orig_last))
 
+        pk_val = h.get("_peak_idx")
+        pk_resolved: Optional[int] = None
+        if pk_val is not None:
+            try:
+                pk_c = int(pk_val)
+                if orig_first <= pk_c <= orig_last:
+                    pk_resolved = pk_c
+            except (TypeError, ValueError):
+                pass
+        if pk_resolved is None and h.get("peak_time") is not None:
+            pt = float(h["peak_time"])
+            pk_resolved = min(
+                range(orig_first, orig_last + 1),
+                key=lambda i: abs(0.5 * (float(segments[i]["start"]) + float(segments[i]["end"])) - pt),
+            )
+        peak_idxs.append(pk_resolved)
+
         ctx_lo = max(0, orig_first - 6)
         ctx_hi = min(n - 1, orig_last + 10)
         lines: List[str] = [
@@ -876,7 +1152,8 @@ def _polish_clip_boundaries(
                 lines.append(f"{i} [{_format_ts(segments[i]['start'])}] {segments[i]['text']}")
         lines.append("[CLIP]")
         for i in range(orig_first, orig_last + 1):
-            lines.append(f"{i} [{_format_ts(segments[i]['start'])}] {segments[i]['text']}")
+            peak_tag = " <-- PEAK" if pk_resolved is not None and i == pk_resolved else ""
+            lines.append(f"{i} [{_format_ts(segments[i]['start'])}] {segments[i]['text']}{peak_tag}")
         if orig_last < ctx_hi:
             lines.append("[AFTER]")
             for i in range(orig_last + 1, ctx_hi + 1):
@@ -927,6 +1204,16 @@ def _polish_clip_boundaries(
 
     polished_out = [dict(h) for h in highlights]
     for cid, (nf, nl) in updates.items():
+        orig_f, orig_l = indexed_bounds[cid]
+        pk = peak_idxs[cid]
+        if pk is not None:
+            if nf > pk:
+                print(f"[highlights/stage3] clip {cid} polish tried to drop peak {pk} at start; keeping first={pk}", flush=True)
+                nf = pk
+            min_nl = min(pk + 1, max(orig_l, nl))
+            if nl < min_nl:
+                print(f"[highlights/stage3] clip {cid} polish tried to drop peak {pk} at end; keeping last={min_nl}", flush=True)
+                nl = min_nl
         # Run linguistic safety net so Stage 3 never introduces a hanging ending or exceeds soft_max_s
         rf, rl = refine_clip_segment_bounds(
             segments,
@@ -937,7 +1224,14 @@ def _polish_clip_boundaries(
             soft_max_s=soft_max_s,
             window_start=0,
             window_stop=n,
+            peak_idx=pk,
         )
+        if pk is not None and not (rf <= pk <= rl):
+            print(
+                f"[highlights/stage3] clip {cid} peak_idx={pk} fell outside refined [{rf}, {rl}]; skipping polish",
+                flush=True,
+            )
+            continue
         new_start = max(0.0, float(segments[rf]["start"]) - LEAD_IN)
         if rf > 0 and float(segments[rf - 1]["end"]) <= float(segments[rf]["start"]):
             new_start = max(new_start, float(segments[rf - 1]["end"]))
@@ -964,9 +1258,28 @@ def _polish_clip_boundaries(
         polished_out[cid]["_last_idx"] = rl
         old_peak = float(polished_out[cid].get("peak_time") or new_start)
         if not (new_start <= old_peak <= new_end):
-            polished_out[cid]["peak_time"] = round(
-                max(new_start, min(max(new_start, new_end - 5.0), new_start + (new_end - new_start) * 0.62)),
-                2,
+            print(
+                f"[highlights/stage3] clip {cid} peak_time={old_peak:.2f}s fell outside "
+                f"[{new_start:.2f}, {new_end:.2f}]; recomputing",
+                flush=True,
+            )
+            if pk is not None and rf <= pk <= rl:
+                polished_out[cid]["peak_time"] = round(
+                    max(new_start, min(max(new_start, new_end - 5.0), float(segments[pk]["start"]))),
+                    2,
+                )
+            else:
+                polished_out[cid]["peak_time"] = round(
+                    max(new_start, min(max(new_start, new_end - 5.0), new_start + (new_end - new_start) * 0.62)),
+                    2,
+                )
+        if pk is not None and rf <= pk <= rl:
+            polished_out[cid]["_peak_idx"] = pk
+        else:
+            pt_cur = float(polished_out[cid]["peak_time"])
+            polished_out[cid]["_peak_idx"] = min(
+                range(rf, rl + 1),
+                key=lambda i: abs(0.5 * (float(segments[i]["start"]) + float(segments[i]["end"])) - pt_cur),
             )
     return polished_out
 
@@ -1093,6 +1406,9 @@ def get_highlights(
     video_title: Optional[str] = None,
     video_channel: Optional[str] = None,
     chapters: Optional[List[Dict]] = None,
+    trace: Optional[Dict] = None,
+    stage1_cache_dir: Optional[str] = None,
+    failed_window_retry_delay_s: Optional[float] = None,
 ) -> Dict:
     """Return {"highlights": [...]} sorted by score, using LLM or Zero-API local scoring."""
     resolved_llm_fn = llm_fn or call_llm
@@ -1104,6 +1420,19 @@ def get_highlights(
         if str(s.get("text", "")).strip()
     ]
     if not segments:
+        if trace is not None:
+            trace.update({
+                "windows": [],
+                "windows_total": 0,
+                "windows_failed": 0,
+                "coverage_pct": 0.0,
+                "content_type": None,
+                "duration": 0.0,
+                "transcript_provider": transcript.get("provider"),
+                "audio_signal": "none",
+                "heatmap_present": bool(heatmap),
+                "reactions_count": len(transcript.get("reactions") or []),
+            })
         return {"highlights": []}
     duration = float(transcript.get("duration") or segments[-1]["end"])
     topic_bounds = segment_topics_texttiling(segments)
@@ -1114,6 +1443,24 @@ def get_highlights(
     audio_signals: Optional[Tuple[List[float], List[float], List[float]]] = None
     if media_path and os.path.isfile(media_path):
         audio_signals = compute_audio_signals(media_path, duration)
+    has_audio_sig = bool(
+        audio_signals is not None
+        and (any(v > 0.0 for v in audio_signals[0]) or any(v > 0.0 for v in audio_signals[2]))
+    )
+    common_trace_meta: Dict = {
+        "windows": [],
+        "windows_total": 0,
+        "windows_failed": 0,
+        "coverage_pct": 0.0,
+        "content_type": content_type,
+        "duration": round(duration, 3),
+        "transcript_provider": transcript.get("provider"),
+        "audio_signal": "full" if has_audio_sig else "none",
+        "heatmap_present": bool(heatmap),
+        "reactions_count": len(transcript.get("reactions") or []),
+    }
+    if trace is not None:
+        trace.update(common_trace_meta)
 
     # Resolve target clip duration window (+8s soft grace for finishing sentences/punchlines cleanly)
     explicit_bounds = min_clip_s is not None or max_clip_s is not None
@@ -1154,18 +1501,35 @@ def get_highlights(
             reactions=transcript.get("reactions"),
             chapters=chapters,
             audio_signals=audio_signals,
+            trace=trace,
         )
-        return {"highlights": local_picks, "mode": "zero_api", "content_type": content_type}
+        if trace is not None:
+            trace["coverage_pct"] = 100.0
+        return {
+            "highlights": local_picks,
+            "mode": "zero_api",
+            "content_type": content_type,
+            "windows_total": 0,
+            "windows_failed": 0,
+            "coverage_pct": 100.0,
+        }
 
     windows = _windows(segments)
     if compile_mode:
         compiled = _get_compile_highlights(
             segments, windows, duration, lang_rule, resolved_llm_fn, heatmap, focus_prompt, cancel_event
         )
-        return {"highlights": compiled, "mode": "compile", "content_type": content_type}
+        return {
+            "highlights": compiled,
+            "mode": "compile",
+            "content_type": content_type,
+            "windows_total": len(windows),
+            "windows_failed": 0,
+            "coverage_pct": 100.0,
+        }
 
     target = min(num_clips, max(1, int(duration // max(12.0, eff_min_s))))
-    wanted = min(28, max(num_clips * 2 + 2, 8))
+    wanted = min(48, max(num_clips * 3 + 2, math.ceil(duration / 75.0), 8))
     clean_focus = " ".join(str(focus_prompt or "").split())[:240]
     focus_instruction = f"- MUST focus specifically on moments matching: {clean_focus}\n" if clean_focus else ""
     strategy_rule = _strategy_instruction(content_type)
@@ -1239,12 +1603,23 @@ def get_highlights(
             context_lines.append(f"Chapters: {chap_summary}")
     context_header = ("\n".join(context_lines) + "\n") if context_lines else ""
 
+    eff_stage1_cache_dir = _resolve_stage1_cache_dir(stage1_cache_dir, resolved_llm_fn)
+
+    def _get_resolved_meta() -> Dict:
+        get_meta_fn = getattr(resolved_llm_fn, "get_last_call_meta", None)
+        if callable(get_meta_fn):
+            return get_meta_fn() or {}
+        if resolved_llm_fn is call_llm:
+            return get_last_llm_meta()
+        return {}
+
     def _run_stage1_window(win_idx: int, window: range):
         if cancel_event is not None and cancel_event.is_set():
             raise RuntimeError("CANCELLED_BY_USER")
         span = segments[window.stop - 1]["end"] - segments[window.start]["start"]
-        count = wanted if len(windows) == 1 else min(14, max(4, math.ceil(wanted * span / max(duration, 1)) + 1))
-        win_target = target if len(windows) == 1 else min(count, max(2, math.ceil(target * span / max(duration, 1))))
+        count = wanted if len(windows) == 1 else min(48, max(6, math.ceil(span / 90.0)))
+        max_fit = max(1, int(span // max(15.0, eff_min_s)))
+        min_count = min(count, max_fit, max(4, math.ceil(count * 0.6)))
         lines = _format_window_lines(
             segments,
             window,
@@ -1263,8 +1638,8 @@ def get_highlights(
         )
         prompt = PROMPT.format(
             replay_legend=replay_legend,
+            min_count=min_count,
             count=count,
-            target=win_target,
             low=prompt_low,
             high=prompt_high,
             min_s=eff_min_s,
@@ -1275,8 +1650,24 @@ def get_highlights(
             context_header=context_header,
             lines=lines,
         )
-        clips = call_highlight_api(prompt, llm_fn=resolved_llm_fn, cancel_event=cancel_event)
-        strict = [
+        cache_key = hashlib.sha256(prompt.encode("utf-8")).hexdigest() if eff_stage1_cache_dir else ""
+        cached = _read_stage1_cache(eff_stage1_cache_dir, cache_key) if cache_key else None
+        if cached is not None:
+            clips, call_meta = cached
+        else:
+            clips, raw_text = _call_highlight_api_with_raw(
+                prompt, llm_fn=resolved_llm_fn, cancel_event=cancel_event
+            )
+            call_meta = _get_resolved_meta()
+            if cache_key:
+                _write_stage1_cache(eff_stage1_cache_dir, cache_key, raw_text, call_meta)
+        raw_trace: List[Tuple[float, float, Optional[int]]] = []
+        if trace is not None:
+            for c in clips:
+                rt = _raw_clip_to_trace(c, segments, window)
+                if rt is not None:
+                    raw_trace.append(rt)
+        hits = [
             h
             for h in (
                 _to_highlight(
@@ -1287,38 +1678,66 @@ def get_highlights(
             )
             if h
         ]
-        fallback = [
-            h
-            for h in (
-                _to_highlight(
-                    c, segments, window, duration, heatmap=heatmap, content_type=content_type,
-                    allow_incomplete=True, min_clip_s=eff_min_s, max_clip_s=eff_max_s, soft_max_s=eff_soft_max_s,
-                )
-                for c in clips
-            )
-            if h
-        ]
-        return win_idx, window, strict, fallback
+        return win_idx, window, hits, raw_trace, call_meta
 
     found: List[Dict] = []
-    fallback_pool: List[Dict] = []
     succeeded_windows: List[range] = []
+    stage1_raw_trace: List[Tuple[float, float, Optional[int]]] = []
+    win_trace_by_idx: Dict[int, Dict] = {}
     error: Optional[Exception] = None
 
-    if len(windows) <= 1:
+    def _win_bounds(w: range) -> List[float]:
+        if not segments or w.stop <= w.start:
+            return [0.0, 0.0]
+        return [round(float(segments[w.start]["start"]), 2), round(float(segments[w.stop - 1]["end"]), 2)]
+
+    def _record_ok_win(wi_num: int, w_obj: range, raw_t: List, meta: Dict) -> None:
+        if trace is None:
+            return
+        rng = _win_bounds(w_obj)
+        win_trace_by_idx[wi_num] = {
+            "range": rng,
+            "span_s": round(max(0.0, rng[1] - rng[0]), 2),
+            "status": "ok",
+            "error": None,
+            "n_clips": len(raw_t),
+            "model_used": meta.get("model_used"),
+            "finish_reason": meta.get("finish_reason"),
+            "output_tokens": meta.get("output_tokens"),
+            "thoughts_tokens": meta.get("thoughts_tokens"),
+        }
+
+    def _record_err_win(wi_num: int, w_obj: range, err_exc: Exception) -> None:
+        if trace is None:
+            return
+        rng = _win_bounds(w_obj)
+        err_meta = _get_resolved_meta()
+        win_trace_by_idx[wi_num] = {
+            "range": rng,
+            "span_s": round(max(0.0, rng[1] - rng[0]), 2),
+            "status": "failed",
+            "error": str(err_exc),
+            "n_clips": 0,
+            "model_used": err_meta.get("model_used"),
+            "finish_reason": err_meta.get("finish_reason"),
+            "output_tokens": err_meta.get("output_tokens"),
+            "thoughts_tokens": err_meta.get("thoughts_tokens"),
+        }
+
+    win_results: Dict[int, tuple] = {}
+    failed_indices: List[int] = []
+    max_workers = min(llm_concurrency(), len(windows)) if len(windows) > 1 else 1
+    if max_workers <= 1:
         for wi, window in enumerate(windows):
             try:
-                _, w_obj, strict_hits, fb_hits = _run_stage1_window(wi, window)
-                succeeded_windows.append(w_obj)
-                found.extend(strict_hits)
-                fallback_pool.extend(fb_hits)
+                win_results[wi] = _run_stage1_window(wi, window)
             except RuntimeError as e:
                 if str(e) == "CANCELLED_BY_USER":
                     raise
                 error = e
+                failed_indices.append(wi)
+                _record_err_win(wi, window, e)
     else:
-        max_workers = min(5, len(windows))
-        win_results: Dict[int, tuple] = {}
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = {executor.submit(_run_stage1_window, wi, w): wi for wi, w in enumerate(windows)}
             for fut in concurrent.futures.as_completed(futures):
@@ -1329,15 +1748,58 @@ def get_highlights(
                     if str(e) == "CANCELLED_BY_USER":
                         raise
                     error = e
-        for wi in sorted(win_results.keys()):
-            _, w_obj, strict_hits, fb_hits = win_results[wi]
-            succeeded_windows.append(w_obj)
-            found.extend(strict_hits)
-            fallback_pool.extend(fb_hits)
+                    failed_indices.append(wi)
+                    _record_err_win(wi, windows[wi], e)
 
-    if not found and fallback_pool:
-        # Only fall back if every single clip in the transcript was flagged incomplete.
-        found = fallback_pool
+    remaining_failed: List[int] = []
+    if failed_indices:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("CANCELLED_BY_USER")
+        if failed_window_retry_delay_s is not None:
+            retry_delay_s = max(0.0, float(failed_window_retry_delay_s))
+        else:
+            try:
+                retry_delay_s = max(0.0, float(os.getenv("LUNA_FAILED_WINDOW_RETRY_DELAY_S", "60.0")))
+            except ValueError:
+                retry_delay_s = 60.0
+        print(
+            f"[highlights/stage1] {len(failed_indices)}/{len(windows)} window(s) failed; "
+            f"retrying failed windows once after {retry_delay_s:.0f}s...",
+            flush=True,
+        )
+        _sleep_cancelable(retry_delay_s, cancel_event)
+        for wi in sorted(failed_indices):
+            try:
+                win_results[wi] = _run_stage1_window(wi, windows[wi])
+            except RuntimeError as e:
+                if str(e) == "CANCELLED_BY_USER":
+                    raise
+                error = e
+                remaining_failed.append(wi)
+                _record_err_win(wi, windows[wi], e)
+
+    for wi in sorted(win_results.keys()):
+        _, w_obj, hits, raw_t, cmeta = win_results[wi]
+        succeeded_windows.append(w_obj)
+        found.extend(hits)
+        stage1_raw_trace.extend(raw_t)
+        _record_ok_win(wi, w_obj, raw_t, cmeta)
+
+    windows_total = len(windows)
+    windows_failed = len(remaining_failed)
+    coverage_pct = _compute_coverage_pct(succeeded_windows, segments, duration)
+
+    if trace is not None:
+        win_list = [win_trace_by_idx[i] for i in sorted(win_trace_by_idx.keys())]
+        trace["windows"] = win_list
+        trace["windows_total"] = windows_total
+        trace["windows_failed"] = windows_failed
+        trace["coverage_pct"] = coverage_pct
+        trace["stage1_raw"] = stage1_raw_trace
+        trace["after_flag_filter"] = _trace_entries(found)
+        trace["stage2_pool"] = []
+        trace["stage2_selected"] = []
+
     if not found and error:
         raise error
     highlights = _drop_overlaps(found)
@@ -1397,6 +1859,9 @@ def get_highlights(
             ]
             highlights = _drop_overlaps(found)
 
+    if trace is not None:
+        trace["after_drop_overlaps"] = _trace_entries(highlights)
+
     # Hybrid Signal-Anchored Safety Net (0 extra LLM calls):
     # inject top uncovered Most Replayed / Reaction spikes into Stage 2 so missed viral moments compete fairly.
     if not clean_focus and polish_boundaries and len(segments) >= 8 and (heatmap or transcript.get("reactions")):
@@ -1430,6 +1895,7 @@ def get_highlights(
             video_title=clean_vtitle,
             reaction_tags_by_seg=reaction_tags_by_seg or None,
             audio_surge_segs=audio_surge_segs or None,
+            trace_out=trace,
         )
 
     # Post-Stage-2 Focused Rescue Pass: if Stage 2 / focus filtering left too few clips (e.g. Gemini-A2 1 clip),
@@ -1451,16 +1917,6 @@ def get_highlights(
             cancel_event=cancel_event,
         )
 
-    # Top up from fallback_pool if strict filtering left fewer clips than target
-    if 0 < len(highlights) < target and fallback_pool:
-        for fb in sorted(fallback_pool, key=lambda h: h["score"], reverse=True):
-            if len(highlights) >= target:
-                break
-            fs, fe = fb["start_time"], fb["end_time"]
-            if any(fs < h["end_time"] and h["start_time"] < fe for h in highlights):
-                continue
-            highlights.append(fb)
-
     # Stage 3 Dedicated Boundary Polish: 1 compact finishing pass inspecting 6 segs before + 10 segs after each clip
     if polish_boundaries and highlights:
         highlights = _polish_clip_boundaries(
@@ -1475,9 +1931,17 @@ def get_highlights(
         )
 
     clean_highlights = _strip_internal_fields(highlights)
+    if trace is not None:
+        trace["final"] = _trace_entries(clean_highlights)
     print(
         f"[highlights] {len(clean_highlights)} clips from {len(windows)} window(s), "
         f"type={content_type}, target={eff_min_s:.0f}-{eff_max_s:.0f}s, {duration:.0f}s",
         flush=True,
     )
-    return {"highlights": clean_highlights, "content_type": content_type}
+    return {
+        "highlights": clean_highlights,
+        "content_type": content_type,
+        "windows_total": windows_total,
+        "windows_failed": windows_failed,
+        "coverage_pct": coverage_pct,
+    }

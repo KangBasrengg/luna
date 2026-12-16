@@ -206,13 +206,15 @@ def compute_audio_signals(media_path: Optional[str], duration: float) -> Tuple[L
         if proc.stdout is None:
             return zeros, list(zeros), list(zeros)
 
-        deadline = time.monotonic() + min(45.0, max(18.0, duration * 0.015))
+        deadline = time.monotonic() + min(90.0, max(18.0, duration * 0.015))
+        timed_out = False
         rms_vals: List[float] = []
         band_vals: List[float] = []
         max_chunks = max(n_secs + 4, 2)
 
         while len(rms_vals) < max_chunks:
             if time.monotonic() > deadline:
+                timed_out = True
                 break
             buf = bytearray()
             while len(buf) < chunk_bytes:
@@ -231,6 +233,11 @@ def compute_audio_signals(media_path: Optional[str], duration: float) -> Tuple[L
                 band_vals.append(0.0)
 
         actual_secs = min(n_secs, len(rms_vals))
+        if timed_out and actual_secs < n_secs - 2:
+            print(
+                f"[local_scorer/audio] audio signal analysis truncated at {actual_secs}/{n_secs}s (deadline reached)",
+                flush=True,
+            )
         if actual_secs < 2:
             return zeros, list(zeros), list(zeros)
 
@@ -480,25 +487,34 @@ def _window_reaction_stats(
     return score, best_t, count
 
 
+_ELONGATED_CHAR_RE = re.compile(r"(.)\1{2,}")
+
+
+def _normalize_elongations(text: str) -> str:
+    """Collapse 3+ repeated characters to 1 for regex hook matching without altering source text."""
+    return _ELONGATED_CHAR_RE.sub(r"\1", text)
+
+
 def _segment_excitement_score(text: str, dom_lang: str) -> float:
     """Compute a per-segment excitement + discourse hook score used to pick anchors, climax peaks, and titles."""
     if not text:
         return 0.0
-    id_h = len(_ID_STRONG_HOOK_RE.findall(text))
-    en_h = len(_EN_STRONG_HOOK_RE.findall(text))
+    norm = _normalize_elongations(text)
+    id_h = len(_ID_STRONG_HOOK_RE.findall(norm))
+    en_h = len(_EN_STRONG_HOOK_RE.findall(norm))
     if dom_lang == "id":
         hook_val = id_h * 1.2 + en_h * 0.45
     elif dom_lang == "en":
         hook_val = en_h * 1.2 + id_h * 0.45
     else:
         hook_val = (id_h + en_h) * 1.0
-    story_h = len(_STORY_SETUP_RE.findall(text))
-    contrast_h = len(_CONTRAST_TWIST_RE.findall(text))
-    confess_h = len(_CONFESSION_OPINION_RE.findall(text))
-    stakes_h = min(2, len(_STAKES_NUMBERS_RE.findall(text)))
+    story_h = len(_STORY_SETUP_RE.findall(norm))
+    contrast_h = len(_CONTRAST_TWIST_RE.findall(norm))
+    confess_h = len(_CONFESSION_OPINION_RE.findall(norm))
+    stakes_h = min(2, len(_STAKES_NUMBERS_RE.findall(norm)))
     excl = text.count("!")
     quest = text.count("?")
-    rep = len(_REPEATED_WORD_BURST_RE.findall(text))
+    rep = len(_REPEATED_WORD_BURST_RE.findall(norm))
     return (
         hook_val
         + story_h * 0.90
@@ -607,9 +623,13 @@ def score_segments_locally(
     reactions: Optional[List[Dict]] = None,
     chapters: Optional[List[Dict]] = None,
     audio_signals: Optional[Tuple[List[float], List[float], List[float]]] = None,
+    trace: Optional[Dict] = None,
 ) -> List[Dict]:
     """Select diverse, non-overlapping highlights locally using multi-signal acoustic, prominence, and narrative cues."""
     if not segments:
+        if trace is not None:
+            trace["candidates"] = []
+            trace["chosen"] = []
         return []
 
     eff_duration = float(duration or 0.0)
@@ -634,6 +654,7 @@ def score_segments_locally(
 
     n_total = len(segments)
     seg_texts: List[str] = [str(s.get("text") or "") for s in segments]
+    seg_match_texts: List[str] = [_normalize_elongations(t) for t in seg_texts]
     seg_lowers: List[str] = [t.lower() for t in seg_texts]
     seg_tokens: List[Set[str]] = [_content_word_set(t) for t in seg_texts]
     df_counts: Dict[str, int] = {}
@@ -655,22 +676,26 @@ def score_segments_locally(
             out[idx_p + 1] = acc
         return out
 
-    seg_id_h = [len(_ID_STRONG_HOOK_RE.findall(t)) for t in seg_texts]
-    seg_en_h = [len(_EN_STRONG_HOOK_RE.findall(t)) for t in seg_texts]
-    seg_rep_h = [len(_REPEATED_WORD_BURST_RE.findall(t)) for t in seg_texts]
-    seg_story_h = [len(_STORY_SETUP_RE.findall(t)) for t in seg_texts]
-    seg_contrast_h = [len(_CONTRAST_TWIST_RE.findall(t)) for t in seg_texts]
-    seg_confess_h = [len(_CONFESSION_OPINION_RE.findall(t)) for t in seg_texts]
-    seg_quote_h = [len(_DIALOGUE_QUOTE_RE.findall(t)) for t in seg_texts]
-    seg_stakes_h = [len(_STAKES_NUMBERS_RE.findall(t)) for t in seg_texts]
-    seg_promo_h = [1 if _PROMO_FILLER_RE.search(t) else 0 for t in seg_texts]
+    seg_id_h = [len(_ID_STRONG_HOOK_RE.findall(t)) for t in seg_match_texts]
+    seg_en_h = [len(_EN_STRONG_HOOK_RE.findall(t)) for t in seg_match_texts]
+    seg_rep_h = [len(_REPEATED_WORD_BURST_RE.findall(t)) for t in seg_match_texts]
+    seg_story_h = [len(_STORY_SETUP_RE.findall(t)) for t in seg_match_texts]
+    seg_contrast_h = [len(_CONTRAST_TWIST_RE.findall(t)) for t in seg_match_texts]
+    seg_confess_h = [len(_CONFESSION_OPINION_RE.findall(t)) for t in seg_match_texts]
+    seg_quote_h = [len(_DIALOGUE_QUOTE_RE.findall(t)) for t in seg_match_texts]
+    seg_stakes_h = [len(_STAKES_NUMBERS_RE.findall(t)) for t in seg_match_texts]
+    seg_promo_h = [1 if _PROMO_FILLER_RE.search(t) else 0 for t in seg_match_texts]
     seg_excl_h = [t.count("!") for t in seg_texts]
     seg_quest_h = [t.count("?") for t in seg_texts]
     seg_words_h = [len(t.split()) for t in seg_texts]
-    seg_id_m_h = [len(_ID_LANG_MARKER_RE.findall(t)) for t in seg_texts]
-    seg_en_m_h = [len(_EN_LANG_MARKER_RE.findall(t)) for t in seg_texts]
+    seg_id_m_h = [len(_ID_LANG_MARKER_RE.findall(t)) for t in seg_match_texts]
+    seg_en_m_h = [len(_EN_LANG_MARKER_RE.findall(t)) for t in seg_match_texts]
     seg_big_gap_after = [
         1 if (si + 1 < n_total and (float(segments[si + 1]["start"]) - float(segments[si]["end"])) >= 2.5) else 0
+        for si in range(n_total)
+    ]
+    seg_scene_gap_after = [
+        1 if (si + 1 < n_total and (float(segments[si + 1]["start"]) - float(segments[si]["end"])) >= 6.0) else 0
         for si in range(n_total)
     ]
 
@@ -688,7 +713,7 @@ def score_segments_locally(
     p_words_h = _prefix(seg_words_h)
     p_id_m_h = _prefix(seg_id_m_h)
     p_en_m_h = _prefix(seg_en_m_h)
-    p_big_gap = _prefix(seg_big_gap_after)
+    p_scene_gap = _prefix(seg_scene_gap_after)
 
     seg_focus_hits: List[int] = (
         [sum(lw.count(term) for term in focus_terms) for lw in seg_lowers]
@@ -1134,7 +1159,7 @@ def score_segments_locally(
             "_end_b": end_b + qa_bonus + arc_b,
             "_lang_m": lang_m,
             "_has_promo": has_promo,
-            "_has_scene_gap": (p_big_gap[ref_end] - p_big_gap[ref_start]) > 0,
+            "_has_scene_gap": (p_scene_gap[ref_end] - p_scene_gap[ref_start]) > 0,
             "_is_full": span >= min_req,
             "_tokens": tok_union,
         })
@@ -1172,7 +1197,7 @@ def score_segments_locally(
                 and not is_question_ending(cur_txt)
                 and not is_short_setup_ending(cur_txt)
                 and not next_segment_continues_thought(nxt_txt, gap_next, has_punctuation=has_punct_global, curr_closed=ends_sentence(cur_txt))
-                and ("!" in cur_txt or _CONTRAST_TWIST_RE.search(cur_txt) or gap_next >= 0.85)
+                and ("!" in cur_txt or _CONTRAST_TWIST_RE.search(_normalize_elongations(cur_txt)) or gap_next >= 0.85)
             )
             if natural_early_stop:
                 break
@@ -1188,6 +1213,8 @@ def score_segments_locally(
                         break
             end_idx += 1
 
+        peak_cand = max(range(start_idx, end_idx + 1), key=lambda si: seg_exc_scores[si])
+        best_peak_si = peak_cand if seg_exc_scores[peak_cand] > 0.0 else None
         ref_start, ref_end = refine_clip_segment_bounds(
             segments,
             start_idx,
@@ -1197,6 +1224,7 @@ def score_segments_locally(
             soft_max_s=soft_max_s,
             window_start=win_lo,
             window_stop=win_hi,
+            peak_idx=best_peak_si,
         )
         qa_bonus = (
             0.05
@@ -1299,6 +1327,7 @@ def score_segments_locally(
             e_idx = s_idx
             while e_idx + 1 < n and float(segments[e_idx]["end"]) < target_e:
                 e_idx += 1
+            pt_idx = _seg_idx_for_time(pt)
             ref_s, ref_e = refine_clip_segment_bounds(
                 segments,
                 s_idx,
@@ -1306,6 +1335,7 @@ def score_segments_locally(
                 min_s=min_req,
                 target_max_s=eff_max_s,
                 soft_max_s=soft_max_s,
+                peak_idx=pt_idx if s_idx <= pt_idx <= e_idx else None,
             )
             _append_candidate(ref_s, ref_e, forced_peak=pt)
 
@@ -1321,6 +1351,9 @@ def score_segments_locally(
         idx = nxt
 
     if not raw_candidates:
+        if trace is not None:
+            trace["candidates"] = []
+            trace["chosen"] = []
         return []
 
     # Calibrate speech pace relative to the video's own median/p90 so dull average talk never saturates
@@ -1352,7 +1385,7 @@ def score_segments_locally(
         ):
             intro_mult = 0.68
         promo_mult = 0.45 if c.get("_has_promo") else 1.0
-        coh_mult = 0.82 if (content_type != "gaming" and c.get("_has_scene_gap")) else 1.0
+        coh_mult = 0.90 if (content_type != "gaming" and c.get("_has_scene_gap")) else 1.0
         total_mult = c["_lang_m"] * intro_mult * promo_mult * coh_mult
 
         if has_any_focus_hit:
@@ -1387,13 +1420,7 @@ def score_segments_locally(
 
     chosen: List[Dict] = []
     chosen_ids: Set[int] = set()
-    # Proportional temporal spacing + soft neighborhood diversity (prevents crowding & avoids forcing dull zones)
-    if eff_duration >= max(1.0, num_clips * 80.0):
-        target_min_gap = max(35.0, min(180.0, eff_duration / max(1.0, num_clips * 4.0)))
-    elif eff_duration >= max(1.0, num_clips * 45.0):
-        target_min_gap = 15.0
-    else:
-        target_min_gap = 2.0
+    target_min_gap = 8.0
 
     prox_window = (
         max(45.0, min(180.0, eff_duration / max(1.0, num_clips * 2.5)))
@@ -1409,15 +1436,20 @@ def score_segments_locally(
                 break
             if id(cand) in chosen_ids:
                 continue
-            if not _is_eligible(cand, chosen, target_min_gap, 0.42):
+            if not _is_eligible(cand, chosen, target_min_gap, 0.80):
                 continue
             eff_rank = cand["_raw_rank"]
+            if chosen:
+                for k in chosen:
+                    jacc = _jaccard_similarity(cand["_tokens"], k["_tokens"])
+                    if jacc > 0.40:
+                        eff_rank *= max(0.1, 1.0 - 0.6 * (jacc - 0.40))
             if prox_window > 0.0 and chosen:
                 cmid = 0.5 * (cand["start_time"] + cand["end_time"])
                 for k in chosen:
                     dist = abs(cmid - 0.5 * (k["start_time"] + k["end_time"]))
                     if dist < prox_window:
-                        eff_rank *= 1.0 - 0.14 * (1.0 - dist / prox_window)
+                        eff_rank *= 1.0 - 0.05 * (1.0 - dist / prox_window)
             if eff_rank > best_eff:
                 best_eff = eff_rank
                 best_cand = cand
@@ -1426,8 +1458,8 @@ def score_segments_locally(
         chosen.append(best_cand)
         chosen_ids.add(id(best_cand))
 
-    # Pass 2 & 3 (keep proportional temporal spacing before collapsing gaps on repetitive/single-topic long streams)
-    for relax_jacc in (0.55, 1.0):
+    # Pass 2 & 3 (keep 8s spacing before collapsing gaps on repetitive/single-topic streams)
+    for relax_jacc in (1.0,):
         if len(chosen) >= num_clips:
             break
         for cand in ordered_pool:
@@ -1446,7 +1478,7 @@ def score_segments_locally(
                 break
             if id(cand) in chosen_ids:
                 continue
-            if _is_eligible(cand, chosen, 0.0, 0.55):
+            if _is_eligible(cand, chosen, 0.0, 0.80):
                 chosen.append(cand)
                 chosen_ids.add(id(cand))
 
@@ -1539,6 +1571,15 @@ def score_segments_locally(
             _fill_unused_gaps(short_floor)
 
     chosen.sort(key=lambda x: x["_raw_rank"], reverse=True)
+    if trace is not None:
+        trace["candidates"] = [
+            (round(float(c["start_time"]), 3), round(float(c["end_time"]), 3), round(float(c.get("_raw_rank", 0.0)), 6))
+            for c in raw_candidates
+        ]
+        trace["chosen"] = [
+            (round(float(c["start_time"]), 3), round(float(c["end_time"]), 3), round(float(c.get("_raw_rank", 0.0)), 6))
+            for c in chosen[:num_clips]
+        ]
     return [
         {
             "start_time": c["start_time"],
@@ -1599,6 +1640,7 @@ def build_signal_anchor_candidates(
         e_idx = s_idx
         while e_idx + 1 < n and float(segments[e_idx]["end"]) < target_e:
             e_idx += 1
+        pk_i = max(0, min(n - 1, bisect.bisect_right(seg_starts, pt) - 1))
         rf, rl = refine_clip_segment_bounds(
             segments,
             s_idx,
@@ -1606,6 +1648,7 @@ def build_signal_anchor_candidates(
             min_s=eff_min,
             target_max_s=eff_max,
             soft_max_s=soft_max,
+            peak_idx=pk_i if s_idx <= pk_i <= e_idx else None,
         )
         s_t = round(max(0.0, float(segments[rf]["start"]) - 0.15), 2)
         e_t = round(min(duration or float(segments[rl]["end"]) + 0.35, float(segments[rl]["end"]) + 0.35), 2)
@@ -1629,6 +1672,7 @@ def build_signal_anchor_candidates(
             "caption": "",
             "_first_idx": rf,
             "_last_idx": rl,
+            "_peak_idx": pk_i if rf <= pk_i <= rl else rf,
             "_hook_opening": f"High audience {origin.replace('_', ' ')}",
             "_payoff_closing": "Peak engagement moment",
             "_opening_text": open_txt,

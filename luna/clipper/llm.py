@@ -8,11 +8,102 @@ import threading
 import time
 from typing import Dict, Optional
 
-from .config import gemini_model, llm_provider, openai_base_url, openai_model, require_gemini_key, require_openai_key
+from .config import (
+    gemini_model,
+    llm_min_interval_s,
+    llm_provider,
+    openai_base_url,
+    openai_model,
+    require_gemini_key,
+    require_openai_key,
+)
 
 # Default HTTP timeouts (ms) for google-genai so hung 504/overload calls fail fast instead of stalling 10+ minutes.
 GEMINI_TEXT_TIMEOUT_MS = 45_000
 GEMINI_AUDIO_TIMEOUT_MS = 120_000
+GEMINI_MAX_OUTPUT_TOKENS = 16_384
+GEMINI_THINKING_BUDGET = 4096
+GEMINI_THINKING_LEVEL = "MEDIUM"
+
+
+def _thinking_config_for_model(model_name: str) -> Dict:
+    if "gemini-3" in (model_name or "").lower():
+        return {"thinking_level": GEMINI_THINKING_LEVEL}
+    return {"thinking_budget": GEMINI_THINKING_BUDGET}
+
+
+def build_gemini_json_config(model_name: Optional[str] = None) -> Dict:
+    """Build Gemini JSON generation config with controlled thinking headroom inside 16k output tokens."""
+    eff_model = model_name or gemini_model()
+    return {
+        "temperature": 0.2,
+        "response_mime_type": "application/json",
+        "max_output_tokens": GEMINI_MAX_OUTPUT_TOKENS,
+        "thinking_config": _thinking_config_for_model(eff_model),
+    }
+
+
+def _config_for_model(config, model_name: str):
+    if isinstance(config, dict) and "thinking_config" in config:
+        updated = dict(config)
+        updated["thinking_config"] = _thinking_config_for_model(model_name)
+        return updated
+    return config
+
+
+def gemini_timeout_ms_for_prompt(prompt: str) -> int:
+    """Scale Gemini HTTP timeout with prompt size so large multi-minute windows do not 504."""
+    n_chars = len(prompt or "")
+    if n_chars <= 24_000:
+        return 90_000
+    if n_chars <= 70_000:
+        return 240_000
+    return 300_000
+
+_LLM_RATE_LOCK = threading.Lock()
+_LAST_LLM_CALL_AT: Optional[float] = None
+_LLM_META_TLS = threading.local()
+
+
+def reset_llm_rate_limiter() -> None:
+    """Reset global live-LLM call pacing state (useful in tests)."""
+    global _LAST_LLM_CALL_AT
+    with _LLM_RATE_LOCK:
+        _LAST_LLM_CALL_AT = None
+
+
+def get_last_llm_meta() -> Dict:
+    """Return metadata recorded from this thread's most recent Gemini call."""
+    return dict(getattr(_LLM_META_TLS, "last_meta", None) or {})
+
+
+def _interruptible_sleep(seconds: float, cancel_event: Optional[threading.Event] = None) -> None:
+    if seconds <= 0.0:
+        return
+    if cancel_event is None:
+        time.sleep(seconds)
+        return
+    deadline = time.monotonic() + seconds
+    while True:
+        if cancel_event.is_set():
+            raise RuntimeError("CANCELLED_BY_USER")
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            break
+        time.sleep(min(0.25, rem))
+
+
+def _enforce_llm_rate_limit(cancel_event: Optional[threading.Event] = None) -> None:
+    global _LAST_LLM_CALL_AT
+    min_interval = llm_min_interval_s()
+    with _LLM_RATE_LOCK:
+        if min_interval > 0.0 and _LAST_LLM_CALL_AT is not None:
+            wait_s = min_interval - (time.monotonic() - _LAST_LLM_CALL_AT)
+            if wait_s > 0.0:
+                _interruptible_sleep(wait_s, cancel_event=cancel_event)
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("CANCELLED_BY_USER")
+        _LAST_LLM_CALL_AT = time.monotonic()
 
 
 class GeminiFallbackExhaustedError(RuntimeError):
@@ -60,6 +151,7 @@ def call_openai_llm(prompt: str, cancel_event: Optional[threading.Event] = None)
 
     if cancel_event is not None and cancel_event.is_set():
         raise RuntimeError("CANCELLED_BY_USER")
+    _enforce_llm_rate_limit(cancel_event=cancel_event)
     base_url = openai_base_url()
     client = OpenAI(api_key=require_openai_key(), base_url=base_url, timeout=60, max_retries=2)
     request = {
@@ -124,7 +216,18 @@ _GEMINI_QUOTA_COOLDOWN_SECONDS = 1800.0
 _GEMINI_QUOTA_COOLDOWNS: Dict[str, float] = {}
 _GEMINI_QUOTA_LOCK = threading.Lock()
 _RETRY_DELAY_SECS_RE = re.compile(r"retrydelay['\"]?\s*[:=]\s*['\"]?(\d+)s", re.IGNORECASE)
+_RETRY_IN_SECS_RE = re.compile(r"retry\s+in\s+(\d+(?:\.\d+)?)\s*s\b", re.IGNORECASE)
 _RETRY_HOURS_RE = re.compile(r"retry\s+in\s+\d+h", re.IGNORECASE)
+
+
+def _parse_retry_delay_seconds(err_str: str) -> Optional[float]:
+    m = _RETRY_DELAY_SECS_RE.search(err_str)
+    if m:
+        return float(m.group(1))
+    m2 = _RETRY_IN_SECS_RE.search(err_str)
+    if m2:
+        return float(m2.group(1))
+    return None
 
 
 def reset_gemini_quota_cooldowns() -> None:
@@ -254,12 +357,13 @@ def gemini_generate_with_fallback(
         _check_cancel()
         model_name = models_to_try[idx]
         idx += 1
+        call_cfg = _config_for_model(config, model_name)
         try:
             print(f"{log_prefix} requesting model={model_name} (attempt 1)...", flush=True)
             response = client.models.generate_content(
                 model=model_name,
                 contents=contents,
-                config=config,
+                config=call_cfg,
             )
             if response and getattr(response, "text", None):
                 return response
@@ -271,12 +375,74 @@ def gemini_generate_with_fallback(
             last_err = e
             print(f"{log_prefix} model={model_name} attempt 1 failed: {err_str}", flush=True)
             if _is_non_retryable_gemini_client_error(e, err_str):
-                raise e
+                if (
+                    isinstance(call_cfg, dict)
+                    and "thinking_config" in call_cfg
+                    and "thinking" in err_str.lower()
+                ):
+                    no_think_cfg = {k: v for k, v in call_cfg.items() if k != "thinking_config"}
+                    print(
+                        f"{log_prefix} model={model_name} rejected thinking_config; retrying without it...",
+                        flush=True,
+                    )
+                    try:
+                        response = client.models.generate_content(
+                            model=model_name,
+                            contents=contents,
+                            config=no_think_cfg,
+                        )
+                        if response and getattr(response, "text", None):
+                            return response
+                        last_err = RuntimeError(f"Empty response from model={model_name}")
+                        continue
+                    except Exception as retry_exc:
+                        if str(retry_exc) == "CANCELLED_BY_USER":
+                            raise
+                        e = retry_exc
+                        err_str = str(retry_exc)
+                        last_err = retry_exc
+                        if _is_non_retryable_gemini_client_error(retry_exc, err_str):
+                            raise retry_exc
+                else:
+                    raise e
             if _is_daily_quota_exhausted_error(err_str):
                 _mark_gemini_model_quota_exhausted(model_name)
-            elif _is_transient_gemini_error(err_str):
-                transient_err = e
-                transient_models.append(model_name)
+            else:
+                low = err_str.lower()
+                is_rpm_429 = "429" in low or "resource_exhausted" in low
+                delay_s = _parse_retry_delay_seconds(err_str) if is_rpm_429 else None
+                if is_rpm_429 and delay_s is not None and 0.0 < delay_s <= 65.0:
+                    print(
+                        f"{log_prefix} model={model_name} per-minute 429; sleeping {delay_s:.1f}s "
+                        "and retrying same model once...",
+                        flush=True,
+                    )
+                    _interruptible_sleep(delay_s, cancel_event=cancel_event)
+                    try:
+                        response = client.models.generate_content(
+                            model=model_name,
+                            contents=contents,
+                            config=call_cfg,
+                        )
+                        if response and getattr(response, "text", None):
+                            return response
+                        last_err = RuntimeError(f"Empty response from model={model_name}")
+                    except Exception as retry_exc:
+                        if str(retry_exc) == "CANCELLED_BY_USER":
+                            raise
+                        r_err = str(retry_exc)
+                        last_err = retry_exc
+                        print(f"{log_prefix} model={model_name} same-model 429 retry failed: {r_err}", flush=True)
+                        if _is_non_retryable_gemini_client_error(retry_exc, r_err):
+                            raise retry_exc
+                        if _is_daily_quota_exhausted_error(r_err):
+                            _mark_gemini_model_quota_exhausted(model_name)
+                        elif _is_transient_gemini_error(r_err):
+                            transient_err = retry_exc
+                            transient_models.append(model_name)
+                elif _is_transient_gemini_error(err_str):
+                    transient_err = e
+                    transient_models.append(model_name)
         if idx == len(models_to_try) and not discovered_added:
             discovered_added = True
             for extra in _discover_gemini_flash_models(client, set(models_to_try)):
@@ -289,12 +455,13 @@ def gemini_generate_with_fallback(
         time.sleep(2)
         for model_name in transient_models[:3]:
             _check_cancel()
+            call_cfg = _config_for_model(config, model_name)
             try:
                 print(f"{log_prefix} retrying model={model_name} (attempt 2)...", flush=True)
                 response = client.models.generate_content(
                     model=model_name,
                     contents=contents,
-                    config=config,
+                    config=call_cfg,
                 )
                 if response and getattr(response, "text", None):
                     return response
@@ -316,19 +483,30 @@ def gemini_generate_with_fallback(
 
 
 def call_gemini_llm(prompt: str, cancel_event: Optional[threading.Event] = None) -> str:
-    """Gemini backend with explicit timeout and fast model failover for 503/504/429 spikes."""
-    client = build_gemini_client(require_gemini_key(), timeout_ms=GEMINI_TEXT_TIMEOUT_MS)
+    """Gemini backend with dynamic timeout and fast model failover for 503/504/429 spikes."""
+    _enforce_llm_rate_limit(cancel_event=cancel_event)
+    _LLM_META_TLS.last_meta = {}
+    client = build_gemini_client(require_gemini_key(), timeout_ms=gemini_timeout_ms_for_prompt(prompt))
     response = gemini_generate_with_fallback(
         client,
         contents=prompt,
-        config={
-            "temperature": 0.2,
-            "response_mime_type": "application/json",
-            "max_output_tokens": 8192,
-        },
+        config=build_gemini_json_config(),
         log_prefix="[llm/gemini]",
         cancel_event=cancel_event,
     )
+    model_used = getattr(response, "model_version", None) or gemini_model()
+    finish_reason = None
+    cands = getattr(response, "candidates", None) or []
+    if cands:
+        fr = getattr(cands[0], "finish_reason", None)
+        finish_reason = getattr(fr, "name", None) or (str(fr) if fr is not None else None)
+    usage = getattr(response, "usage_metadata", None)
+    _LLM_META_TLS.last_meta = {
+        "model_used": model_used,
+        "finish_reason": finish_reason,
+        "output_tokens": getattr(usage, "candidates_token_count", None) if usage is not None else None,
+        "thoughts_tokens": getattr(usage, "thoughts_token_count", None) if usage is not None else None,
+    }
     return response.text or ""
 
 

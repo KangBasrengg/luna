@@ -785,7 +785,13 @@ def create_progress_hook(job_id: str, finished_pct: Optional[float] = None):
             if d.get("fragment_index") and d.get("fragment_count"):
                 frags_str = f"{d.get('fragment_index')}/{d.get('fragment_count')} frag"
 
-            jobs[job_id]["progress"] = pct
+            cur_stage = jobs.get(job_id, {}).get("stage")
+            if cur_stage == "downloading_audio_signals":
+                jobs[job_id]["progress"] = round(52.0 + pct * 0.10, 1)
+            elif cur_stage == "extracting_audio":
+                jobs[job_id]["progress"] = round(35.0 + pct * 0.05, 1)
+            else:
+                jobs[job_id]["progress"] = pct
             jobs[job_id]["step_progress"] = pct
             jobs[job_id]["updated_at"] = time.time()
             jobs[job_id]["download_speed"] = speed_str
@@ -798,6 +804,15 @@ def create_progress_hook(job_id: str, finished_pct: Optional[float] = None):
             jobs[job_id]["download_speed"] = ""
             jobs[job_id]["download_eta"] = ""
             jobs[job_id]["download_frags"] = ""
+            cur_stage = jobs.get(job_id, {}).get("stage")
+            if cur_stage == "downloading_audio_signals":
+                jobs[job_id]["step_progress"] = 100.0
+                jobs[job_id]["progress"] = max(float(jobs[job_id].get("progress") or 0.0), 62.0)
+                return
+            if cur_stage == "extracting_audio":
+                jobs[job_id]["step_progress"] = 100.0
+                jobs[job_id]["progress"] = max(float(jobs[job_id].get("progress") or 0.0), 40.0)
+                return
             if is_video_only:
                 # Audio stream runs next for video+audio formats; avoid marking 100% early.
                 jobs[job_id]["progress"] = max(float(jobs[job_id].get("progress") or 0.0), 88.0)
@@ -2393,7 +2408,19 @@ def _worker_process(job_id: str, req: ProcessRequest):
                     jobs[job_id]["download_speed"] = ""
                     jobs[job_id]["download_eta"] = ""
                     jobs[job_id]["stage_detail"] = "Transcribing audio with local Faster-Whisper..."
-                elif stage in ("transcribing", "extracting_audio", "uploading"):
+                elif stage == "extracting_audio":
+                    _set_progress(35.0)
+                    jobs[job_id]["step_progress"] = 0.0
+                    jobs[job_id]["download_speed"] = ""
+                    jobs[job_id]["download_eta"] = ""
+                    jobs[job_id]["stage_detail"] = "Downloading audio for transcription..."
+                elif stage == "downloading_audio_signals":
+                    _set_progress(52.0)
+                    jobs[job_id]["step_progress"] = 0.0
+                    jobs[job_id]["download_speed"] = ""
+                    jobs[job_id]["download_eta"] = ""
+                    jobs[job_id]["stage_detail"] = "Downloading audio for energy analysis..."
+                elif stage in ("transcribing", "uploading"):
                     _set_progress(35.0)
                     jobs[job_id]["step_progress"] = 0.0
                     jobs[job_id]["download_speed"] = ""

@@ -119,6 +119,7 @@ class TestClipperResilience(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with patch.object(clipper_mod, "_probe_dims", return_value=(1920, 1080, 60.0)), \
                     patch.object(clipper_mod, "_get_encoder_flags", return_value=["-c:v", "h264_amf", "-quality", "speed"]), \
+                    patch.object(clipper_mod, "_probe_has_video", return_value=True), \
                     patch.object(clipper_mod, "_run_ffmpeg", side_effect=fake_run), \
                     patch.object(clipper_mod.concurrent.futures, "ThreadPoolExecutor", wraps=clipper_mod.concurrent.futures.ThreadPoolExecutor) as exec_spy:
                 results = crop_highlights_local(

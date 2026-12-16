@@ -1,7 +1,9 @@
 import json
+import os
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from luna.clipper import highlights, local_scorer
 from luna.clipper.text_boundaries import (
@@ -229,14 +231,28 @@ class TestMasalah1Moments(unittest.TestCase):
                     })
             return json.dumps({"clips": []})
 
-        res = highlights.get_highlights(
-            {"duration": t, "segments": big_segs},
-            num_clips=2,
-            llm_fn=slow_parallel_llm,
-            zero_api=False,
-        )
-        self.assertGreaterEqual(max_concurrent, 2, "Stage 1 multi-window LLM calls should run concurrently")
+        with patch.dict(os.environ, {"LLM_CONCURRENCY": "3"}):
+            res = highlights.get_highlights(
+                {"duration": t, "segments": big_segs},
+                num_clips=2,
+                llm_fn=slow_parallel_llm,
+                zero_api=False,
+            )
+        self.assertGreaterEqual(max_concurrent, 2, "Stage 1 multi-window LLM calls should run concurrently when LLM_CONCURRENCY > 1")
         self.assertGreaterEqual(len(res["highlights"]), 1)
+
+        # Default LLM_CONCURRENCY=1 runs paced sequentially
+        active = 0
+        max_concurrent = 0
+        with patch.dict(os.environ, {"LLM_CONCURRENCY": ""}):
+            res_seq = highlights.get_highlights(
+                {"duration": t, "segments": big_segs},
+                num_clips=2,
+                llm_fn=slow_parallel_llm,
+                zero_api=False,
+            )
+        self.assertEqual(max_concurrent, 1)
+        self.assertGreaterEqual(len(res_seq["highlights"]), 1)
 
     def test_local_scorer_respects_topic_boundaries_focus_and_gaming_leadup(self):
         # 1. Listicle topic boundary + strict Moment Focus

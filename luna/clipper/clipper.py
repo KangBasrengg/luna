@@ -2000,6 +2000,37 @@ def _probe_has_audio(path: str) -> bool:
     return has_a
 
 
+def _probe_has_video(path: str) -> bool:
+    """Return True when media file contains a valid non-empty video stream."""
+    if not path or not os.path.isfile(path):
+        return False
+    try:
+        out = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=codec_type,width,height", "-of", "json", path,
+            ],
+            capture_output=True, text=True, timeout=6, check=False,
+        )
+    except FileNotFoundError:
+        return True
+    except Exception:
+        return False
+    if out.returncode != 0:
+        return False
+    try:
+        meta = json.loads(out.stdout or "{}")
+        for st in (meta.get("streams") or []):
+            if st.get("codec_type") == "video":
+                w = int(st.get("width") or 0)
+                h = int(st.get("height") or 0)
+                if w > 0 and h > 0:
+                    return True
+    except Exception:
+        return False
+    return False
+
+
 def _find_quiet_audio_valley(
     source_path: str,
     win_start: float,
@@ -2123,23 +2154,30 @@ def _encode(
                 fc_str = f"[0:v]{vf}[vout]"
                 _run_ffmpeg([*cmd, "-filter_complex", fc_str, "-map", "[vout]", "-map", "0:a?", *tail], timeout=clip_timeout, cancel_event=cancel_event)
             else:
-                _run_ffmpeg([*cmd, *(["-vf", vf] if vf else []), *tail], timeout=clip_timeout, cancel_event=cancel_event)
-            return
-        with tempfile.TemporaryDirectory() as tmp:
-            rendered = render_cues(cues, frame_w, frame_h, tmp)
-            if not vf:
-                vf_for_sub = "setpts=PTS-STARTPTS"
-            elif "setpts=" in vf:
-                vf_for_sub = vf
-            else:
-                vf_for_sub = f"setpts=PTS-STARTPTS,{vf}"
-            if len(rendered) > MAX_INLINE_OVERLAY_SCREENS:
-                # one -i per cue plus the inline graph overruns the Windows command
-                # line; the graph goes in a script file that TemporaryDirectory clears
-                script_path = os.path.join(tmp, "filtergraph.txt")
-                _run_ffmpeg([*cmd, *overlay_args_script(rendered, vf_for_sub, script_path), *tail], timeout=clip_timeout, cancel_event=cancel_event)
-            else:
-                _run_ffmpeg([*cmd, *overlay_args(rendered, vf_for_sub), *tail], timeout=clip_timeout, cancel_event=cancel_event)
+                _run_ffmpeg([*cmd, "-map", "0:v:0", "-map", "0:a?", *(["-vf", vf] if vf else []), *tail], timeout=clip_timeout, cancel_event=cancel_event)
+        else:
+            with tempfile.TemporaryDirectory() as tmp:
+                rendered = render_cues(cues, frame_w, frame_h, tmp)
+                if not vf:
+                    vf_for_sub = "setpts=PTS-STARTPTS"
+                elif "setpts=" in vf:
+                    vf_for_sub = vf
+                else:
+                    vf_for_sub = f"setpts=PTS-STARTPTS,{vf}"
+                if len(rendered) > MAX_INLINE_OVERLAY_SCREENS:
+                    # one -i per cue plus the inline graph overruns the Windows command
+                    # line; the graph goes in a script file that TemporaryDirectory clears
+                    script_path = os.path.join(tmp, "filtergraph.txt")
+                    _run_ffmpeg([*cmd, *overlay_args_script(rendered, vf_for_sub, script_path), *tail], timeout=clip_timeout, cancel_event=cancel_event)
+                else:
+                    _run_ffmpeg([*cmd, *overlay_args(rendered, vf_for_sub), *tail], timeout=clip_timeout, cancel_event=cancel_event)
+
+        if os.path.isfile(out_path) and not _probe_has_video(out_path):
+            try:
+                os.remove(out_path)
+            except OSError:
+                pass
+            raise RuntimeError("Encoded output has no video stream")
 
     try:
         _encode_with(enc_flags)
