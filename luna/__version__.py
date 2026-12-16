@@ -3,4 +3,4 @@
 #
 # This file is part of Luna. See LICENSE and NOTICE at the repository root.
 
-__version__ = "3.1.2"
+__version__ = "3.2.0"
