@@ -22,7 +22,7 @@
 
 ---
 
-**Luna** is a local web app for downloading video and audio from YouTube, Instagram, and TikTok, organizing files in Workspace, and turning long videos into short clips with AI. Downloads need no API keys and run straight on your machine. For AI Short Clips, Luna runs locally without AI API keys using YouTube captions and local highlight scoring (`Local (No API Key)` + `Auto (YouTube Captions First)`), or connects to cloud models (Gemini, OpenAI-compatible chat models, Groq Whisper, ElevenLabs Scribe) and renders vertical or widescreen clips locally with FFmpeg. An internet connection is still required to fetch videos, metadata, and YouTube captions; local scoring and FFmpeg rendering run on your machine.
+**Luna** is a local web app for downloading video and audio from YouTube, Kick, Instagram, and TikTok, organizing files in Workspace, and turning long videos into short clips with AI. Downloads need no API keys and run straight on your machine. For AI Short Clips, Luna runs locally without AI API keys using YouTube captions and local highlight scoring (`Local (No API Key)` + `Auto (YouTube Captions First)`), or connects to cloud models (Gemini, OpenAI-compatible chat models, Groq Whisper, ElevenLabs Scribe) and renders vertical or widescreen clips locally with FFmpeg. An internet connection is still required to fetch videos, metadata, and YouTube captions; local scoring and FFmpeg rendering run on your machine.
 
 <p align="center">
   <img src="luna/assets/screenshots/luna-home.png" alt="Luna home screen with YouTube Full HD Video downloader controls" width="100%" />
@@ -156,7 +156,7 @@ You can also update from a terminal by re-running the install command above, or 
 
 | Feature | API keys | What it does |
 | --- | --- | --- |
-| Video & MP3 download | None | Downloads video or 320 kbps MP3 from YouTube, TikTok, and Instagram |
+| Video & MP3 download | None | Downloads video or 320 kbps MP3 from YouTube, Kick, TikTok, and Instagram |
 | AI Short Clips | Optional (`Local (No API Key)` default, or Gemini / OpenAI-compatible + Groq / ElevenLabs) | Picks viral moments and renders `9:16`, `1:1`, `3:4`, or `16:9` clips (`3-15` clips, Auto or Custom duration) with Face Track, Dual Split, Gaming Split, Screencast Blur, Free & Fast Mode, local low-bitrate audio scoring (`<= 2h`), and MP4 video-stream verification |
 | Full Video Studio | None | Non-destructive NLE for downloaded videos: multi-block timeline cuts, Auto Cut Silence, 2D Speed Curve, aspect ratio reframing, 6 Looks + Adjust, Smart Audio, multi-layer audio, and GPU-accelerated export |
 | AI Clipper Studio | None | Edits AI-generated clips locally with 6 subtitle styles (Selene, Amber Karaoke, Crisp Clean, Pill Box, Condensed Impact, Word Focus), subtitle translation, Check Frame preview, background music slice picker, Multi-Ratio batch export, and non-destructive MP4 export |
@@ -164,6 +164,7 @@ You can also update from a terminal by re-running the install command above, or 
 | Workspace | None | Organizes, previews, searches, bulk-selects, renames, and manages local downloads and clips |
 | Interface & Settings | None | Full Light and Dark themes, Side Navigation (default drawer with Recent Workspaces) or Top Pill Bar, 6-tab Settings modal with interactive Media Storage donut breakdown, and Dark Studio background presets (`Default Dark` + static/motion presets) |
 | Local Whisper transcription | None for transcription | Install `requirements-whisper.txt` and set `LOCAL_TRANSCRIBE_PROVIDER=whisper` |
+| Kick clips and VODs | None for download | Paste a Kick link in Studio to save a clip or VOD as MP4 or MP3, or a `kick.com/<channel>/videos/<id>` link in AI Clipper to cut it into short clips. Kick has no captions, so AI Clipper needs a speech-to-text provider or local Whisper. If your ISP blocks Kick, set a network proxy or use a VPN |
 | Network proxy | None | Optional. Set an `http://`, `https://` or `socks5://` proxy in **Settings > Media Storage > Network Proxy** (`LUNA_PROXY`) when your ISP blocks a site. It covers downloads, captions and previews, not AI provider calls. SOCKS proxies download the whole video instead of Fast Partial sections |
 | Cookies for restricted videos | None | Optional upload in Settings for age- or login-gated sources (`cookies.txt`) |
 

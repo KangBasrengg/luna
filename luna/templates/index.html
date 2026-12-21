@@ -331,6 +331,10 @@
                 <img src="/assets/tiktok-logo.svg?v=3" alt="TikTok" class="w-3.5 h-3.5 object-contain flex-shrink-0" />
                 <span class="platform-item-title truncate">TikTok</span>
               </div>
+              <div onclick="selectPlatformFromMenu('kick')" class="platform-menu-item" data-plat="kick">
+                <img src="/assets/kick-logo.svg?v=1" alt="Kick" class="w-3.5 h-3.5 object-contain flex-shrink-0" />
+                <span class="platform-item-title truncate">Kick</span>
+              </div>
             </div>
           </div>
 
@@ -805,6 +809,11 @@
               class="vault-u-tab" data-filter="tiktok" id="btn-vault-plat-tiktok">
               <span>TikTok</span>
               <span class="vault-u-count" id="vaultCountTiktok">0</span>
+            </button>
+            <button type="button" role="tab" aria-selected="false" onclick="setVaultFilter('kick', this)"
+              class="vault-u-tab" data-filter="kick" id="btn-vault-plat-kick">
+              <span>Kick</span>
+              <span class="vault-u-count" id="vaultCountKick">0</span>
             </button>
           </div>
 
@@ -1576,7 +1585,8 @@
         <div class="pl-4 text-zinc-300">├── 02-YouTube-Full\ <span class="text-zinc-500">// Full YouTube videos, Trimmer batches &amp; Studio *_edited.mp4</span></div>
         <div class="pl-4 text-zinc-300">├── 03-Instagram-Reels\ <span class="text-zinc-500">// Instagram Reels videos</span></div>
         <div class="pl-4 text-zinc-300">├── 04-TikTok-Clean\ <span class="text-zinc-500">// TikTok videos without a watermark</span></div>
-        <div class="pl-4 text-zinc-300">└── 05-Audio-MP3\ <span class="text-zinc-500">// 320 kbps Audio MP3 workspaces</span></div>
+        <div class="pl-4 text-zinc-300">├── 05-Audio-MP3\ <span class="text-zinc-500">// 320 kbps Audio MP3 workspaces</span></div>
+        <div class="pl-4 text-zinc-300">└── 06-Kick\ <span class="text-zinc-500">// Kick clips and VODs</span></div>
       </div>
 
       <!-- Vault Management Features (Cardless Docs Layout) -->
@@ -1640,7 +1650,7 @@
             </svg>
           </div>
           <p class="text-xs text-zinc-400 mt-2 hidden leading-relaxed">
-            Luna checks that the link uses <code class="font-mono text-zinc-300">http://</code> or <code class="font-mono text-zinc-300">https://</code>, resolves to a public host, and comes from YouTube, Instagram, or TikTok. Check the link and try again.
+            Luna checks that the link uses <code class="font-mono text-zinc-300">http://</code> or <code class="font-mono text-zinc-300">https://</code>, resolves to a public host, and comes from YouTube, Kick, Instagram, or TikTok. Check the link and try again.
           </p>
         </div>
 
@@ -3027,7 +3037,7 @@
       class="bg-[#171717] border border-white/[0.08] rounded-2xl p-6 max-w-sm w-full shadow-[0_25px_70px_rgba(0,0,0,0.95)] transform transition-all duration-150 scale-95 opacity-0">
       <h3 id="noticeModalHeading" class="text-sm font-semibold text-white">Invalid URL</h3>
       <p id="noticeModalDesc" class="text-xs text-zinc-400 mt-1.5 leading-relaxed">
-        The video link is invalid. Make sure it starts with https:// and comes from YouTube, Instagram, or TikTok.
+        The video link is invalid. Make sure it starts with https:// and comes from YouTube, Kick, Instagram, or TikTok.
       </p>
       <div class="flex items-center justify-end gap-2 mt-6 pt-3 border-t border-white/[0.06]">
         <button type="button" onclick="closeNoticeModal()"

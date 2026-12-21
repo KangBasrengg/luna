@@ -8,10 +8,12 @@ import threading
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .clipper import crop_highlights_local
-from .config import llm_provider
+from .config import llm_provider, transcribe_provider
 from .downloader import (
     ActiveLivestreamError,
+    _existing_download,
     _extract_youtube_video_id,
+    _is_under_output_dir,
     _load_download_info_sidecar,
     _resolve_local_path,
     _set_last_download_info,
@@ -19,9 +21,12 @@ from .downloader import (
     download_clip_sections,
     download_youtube_local,
     get_last_download_info,
+    is_kick_url,
     probe_youtube_metadata,
+    prune_video_cache,
     reset_last_download_info,
     shared_video_cache_dir,
+    source_cache_id,
 )
 from .highlights import get_highlights
 from .llm import call_llm
@@ -172,12 +177,23 @@ def generate_shorts(
     transcript: Optional[Dict] = None
     meta_info: Dict = {}
 
-    vid = _extract_youtube_video_id(youtube_url)
+    is_kick = is_kick_url(youtube_url)
+    vid = source_cache_id(youtube_url) if is_kick else _extract_youtube_video_id(youtube_url)
     local_src = _resolve_local_path(youtube_url)
-    is_remote_yt = bool(vid) and not local_src
+    is_remote = bool(vid) and not local_src
+    if is_remote and is_kick:
+        # Kick has no captions, so stop before a multi-hour download nothing can transcribe.
+        if transcribe_provider() == "youtube":
+            raise RuntimeError(
+                "Kick VODs have no captions. Switch Transcription provider in Settings to Auto, "
+                "Local Whisper, or a cloud speech-to-text provider."
+            )
+        unavailable = speech_to_text_unavailable_reason()
+        if unavailable:
+            raise RuntimeError(unavailable)
     needs_duration_precheck = int(num_clips) > CUSTOM_CLIPS_LONG_VIDEO_THRESHOLD
 
-    if is_remote_yt and (fast_mode or needs_duration_precheck):
+    if is_remote and (fast_mode or needs_duration_precheck):
         cached_meta = _load_download_info_sidecar([shared_video_cache_dir()], vid) if vid else None
         if cached_meta and float(cached_meta.get("duration") or 0.0) > 0.0:
             meta_info = cached_meta
@@ -198,7 +214,11 @@ def generate_shorts(
             pre_dur = _probe_local_media_duration(local_src)
         validate_clip_count_for_duration(num_clips, pre_dur)
 
-    use_partial_flow = bool(fast_mode and is_remote_yt and dur_meta >= FAST_PARTIAL_MIN_DURATION_S)
+    use_partial_flow = bool(fast_mode and is_remote and dur_meta >= FAST_PARTIAL_MIN_DURATION_S)
+    source_download_fmt = _resolve_source_download_fmt(download_format, aspect_ratio)
+    if use_partial_flow and _existing_download(shared_video_cache_dir(), vid, source_download_fmt):
+        print("[pipeline/fast] full video already cached, skipping section downloads", flush=True)
+        use_partial_flow = False
     if on_status:
         on_status("workflow_partial" if use_partial_flow else "workflow_full")
 
@@ -235,13 +255,18 @@ def generate_shorts(
         if need_audio:
             if on_status:
                 on_status("downloading_audio_signals" if has_native_subs else "extracting_audio")
+            # Audio joins the source videos in output/_cache/, so clipping a video again reuses it.
+            share_audio = out_dir is None or _is_under_output_dir(out_dir)
+            audio_dir = shared_video_cache_dir() if share_audio else out_dir
             try:
                 audio_path = download_audio_only(
                     youtube_url,
-                    out_dir=out_dir,
+                    out_dir=audio_dir,
                     progress_hook=progress_hook,
                     low_bitrate=has_native_subs,
                 )
+                if share_audio:
+                    prune_video_cache(audio_dir, protect_paths={audio_path})
             except ActiveLivestreamError:
                 raise
             except Exception as aud_err:
@@ -257,8 +282,6 @@ def generate_shorts(
             if on_status:
                 on_status("workflow_full")
                 on_status("downloading")
-
-    source_download_fmt = _resolve_source_download_fmt(download_format, aspect_ratio)
 
     if not use_partial_flow:
         source_path = download_youtube_local(
