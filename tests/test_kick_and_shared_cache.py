@@ -34,7 +34,8 @@ class TestKickLinks(unittest.TestCase):
     def test_process_accepts_kick_downloads_and_clips_finished_vods(self):
         client = TestClient(app_module.app)
         with patch.object(app_module, "external_url_problem", return_value=None), \
-                patch.object(app_module, "_worker_process"):
+                patch.object(app_module, "_worker_process"), \
+                patch.dict(app_module.jobs):
             def post(url, action):
                 return client.post("/api/process", json={"url": url, "action": action, "zero_api": True})
 
