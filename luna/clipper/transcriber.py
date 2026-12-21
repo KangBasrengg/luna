@@ -23,8 +23,11 @@ from typing import Callable, Dict, List, Optional, Tuple
 from ..cookies import youtube_cookie_file
 from .clipper import _run_ffmpeg
 from .text_boundaries import is_sentence_ending_token
+from .fast_http import caption_api_options
 from .config import (
     ROOT_DIR,
+    network_proxy,
+    requests_proxies,
     gemini_model,
     local_output_dir,
     local_whisper_device,
@@ -836,6 +839,16 @@ def _select_best_subtitle_tracks(
     return candidates
 
 
+def _get_through_proxy(url: str, headers: Dict[str, str], timeout: float) -> str:
+    """GET through LUNA_PROXY. urllib has no SOCKS support, so this uses requests."""
+    import requests
+
+    resp = requests.get(url, headers=headers, timeout=timeout, proxies=requests_proxies())
+    if resp.status_code >= 400:
+        raise urllib.error.HTTPError(url, resp.status_code, resp.reason, resp.headers, None)
+    return resp.content.decode("utf-8", errors="ignore")
+
+
 def _fetch_subtitle_url_with_backoff(
     url: str,
     *,
@@ -854,9 +867,12 @@ def _fetch_subtitle_url_with_backoff(
     }
     for attempt in range(max_retries + 1):
         try:
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read().decode("utf-8", errors="ignore")
+            if network_proxy():
+                raw = _get_through_proxy(url, headers, timeout)
+            else:
+                req = urllib.request.Request(url, headers=headers)
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    raw = resp.read().decode("utf-8", errors="ignore")
             if not raw.strip():
                 return None
             parsed = _parse_json3_content(raw) if fmt == "json3" else _parse_vtt_content(raw)
@@ -1027,7 +1043,7 @@ def _try_fetch_native_youtube_subtitles(
     if vid:
         try:
             from youtube_transcript_api import YouTubeTranscriptApi
-            api = YouTubeTranscriptApi()
+            api = YouTubeTranscriptApi(**caption_api_options())
             t_list = api.list(vid)
             all_tracks = list(t_list)
 
@@ -1142,6 +1158,8 @@ def _try_fetch_native_youtube_subtitles(
                 }
                 if cookie_file:
                     ydl_sub_opts["cookiefile"] = cookie_file
+                if network_proxy():
+                    ydl_sub_opts["proxy"] = network_proxy()
 
                 print(
                     f"[transcribe/yt-dlp-subs] Fetching YouTube {fmt_pref} subtitles for {vid} "

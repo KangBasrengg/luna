@@ -2513,6 +2513,26 @@
               </div>
               <div id="storageBreakdownLegend" class="luna-storage-legend"></div>
             </div>
+
+            <!-- Network proxy: for sites an ISP blocks. A system VPN needs nothing here. -->
+            <div id="networkProxyBlock" class="pt-3 mt-1 border-t border-white/[0.06] space-y-2">
+              <div class="flex items-center justify-between text-xs">
+                <label class="font-medium text-zinc-200" for="inputNetworkProxy">Network Proxy</label>
+                <button type="button" id="btnSaveNetworkProxy" onclick="saveNetworkProxy()"
+                  class="text-[11px] text-zinc-400 hover:text-white transition flex items-center gap-1.5 font-sans cursor-pointer group">
+                  <i data-lucide="save" class="w-3.5 h-3.5 text-zinc-500 group-hover:text-white transition-colors"></i>
+                  <span>Save Proxy</span>
+                </button>
+              </div>
+              <div class="t-input-wrap">
+                <div class="t-input">
+                  <input type="text" id="inputNetworkProxy" value="" autocomplete="off" spellcheck="false"
+                    placeholder="Empty = direct. Example: socks5://127.0.0.1:1080"
+                    class="w-full h-full bg-transparent px-3 text-xs font-mono text-white placeholder-zinc-500 outline-none" />
+                </div>
+              </div>
+              <p class="text-[11px] text-zinc-500">Used for downloads, captions and previews when your ISP blocks a site. AI providers connect directly. Leave empty when you use a VPN.</p>
+            </div>
           </div>
 
           <!-- Pane 3: System Status -->

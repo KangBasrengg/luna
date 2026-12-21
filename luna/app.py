@@ -65,6 +65,11 @@ from .clipper.config import (
     DEFAULT_OPENAI_BASE_URL,
     clip_language,
     default_fast_partial,
+    PROXY_PASSWORD_MASK,
+    mask_proxy_url,
+    network_proxy,
+    normalize_proxy_url,
+    requests_proxies,
     elevenlabs_base_url,
     elevenlabs_stt_model,
     free_fast_mode,
@@ -81,6 +86,7 @@ from .clipper.config import (
     transcribe_provider_label,
     ui_theme,
 )
+from .clipper.fast_http import caption_api_options
 from .clipper.downloader import (
     CLIPPER_FORMAT_SORT,
     YOUTUBE_FORMAT_SORT,
@@ -426,6 +432,10 @@ def external_url_problem(url: str) -> Optional[str]:
     try:
         infos = socket.getaddrinfo(hostname_lower, port, proto=socket.IPPROTO_TCP)
     except socket.gaierror:
+        # A proxy resolves the name itself, and sites an ISP blocks often fail local DNS on
+        # purpose. The host already passed the supported-platform list above.
+        if network_proxy():
+            return None
         return "Could not reach that site. Check your internet connection and try again."
     if not infos:
         return "Could not reach that site. Check your internet connection and try again."
@@ -943,14 +953,14 @@ def download_tiktok_video(url: str, output_dir: str, progress_hook: Optional[Cal
 
     # Fallback to tikwm with live progress
     try:
-        r = requests.get(f"https://www.tikwm.com/api/?url={url}&hd=1", timeout=30, headers={"User-Agent": "Mozilla/5.0"})
+        r = requests.get(f"https://www.tikwm.com/api/?url={url}&hd=1", timeout=30, headers={"User-Agent": "Mozilla/5.0"}, proxies=requests_proxies())
         data = r.json()
         if data.get("code") == 0:
             video_url = data["data"].get("hdplay") or data["data"].get("play")
             title = data["data"].get("title", "tiktok")
             clean = sanitize_title(title)
             out_path = os.path.join(output_dir, f"{clean}.mp4")
-            with requests.get(video_url, stream=True, timeout=120) as vr:
+            with requests.get(video_url, stream=True, timeout=120, proxies=requests_proxies()) as vr:
                 total_len = int(vr.headers.get("content-length", 0))
                 downloaded = 0
                 t0 = time.time()
@@ -1030,7 +1040,7 @@ def _download_thumbnail_file(thumb_url: str, output_dir: str, stem: str) -> str:
     if not thumb_url or not thumb_url.startswith(("http://", "https://")):
         return ""
     try:
-        resp = requests.get(thumb_url, timeout=10, stream=True)
+        resp = requests.get(thumb_url, timeout=10, stream=True, proxies=requests_proxies())
         resp.raise_for_status()
         ctype = (resp.headers.get("content-type") or "").lower()
         if "webp" in ctype:
@@ -1475,6 +1485,7 @@ def _resolve_safe_redirect(url: str, headers: Dict[str, str], max_hops: int = 5)
             timeout=4.0,
             allow_redirects=False,
             stream=True,
+            proxies=requests_proxies(),
         )
         try:
             status = getattr(r, "status_code", None)
@@ -1518,6 +1529,7 @@ def _fetch_tiktok_preview(url: str):
                 f"https://www.tiktok.com/oembed?url={requests.utils.quote(candidate, safe='')}",
                 headers=_TIKTOK_BROWSER_HEADERS,
                 timeout=3.5,
+                proxies=requests_proxies(),
             )
             if r.status_code == 200:
                 odata = r.json()
@@ -1531,7 +1543,7 @@ def _fetch_tiktok_preview(url: str):
 
     if not t and external_url_problem(clean_url) is None:
         try:
-            r = requests.get(clean_url, headers=_TIKTOK_BROWSER_HEADERS, timeout=4.0, allow_redirects=False)
+            r = requests.get(clean_url, headers=_TIKTOK_BROWSER_HEADERS, timeout=4.0, allow_redirects=False, proxies=requests_proxies())
             if r.status_code == 200:
                 page_html = r.text[:250_000]
                 t = _extract_meta_content(page_html, "og:title") or _extract_meta_content(page_html, "twitter:title")
@@ -1590,7 +1602,8 @@ async def api_info(req: InfoRequest):
                         "https://www.youtube.com/youtubei/v1/player",
                         json=payload,
                         headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
-                        timeout=3.0
+                        timeout=3.0,
+                        proxies=requests_proxies(),
                     )
                     if r.status_code == 200:
                         vd = r.json().get("videoDetails", {})
@@ -1608,7 +1621,8 @@ async def api_info(req: InfoRequest):
                     try:
                         r = requests.get(
                             f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={vid_id}&format=json",
-                            timeout=2.0
+                            timeout=2.0,
+                            proxies=requests_proxies(),
                         )
                         if r.status_code == 200:
                             odata = r.json()
@@ -1625,7 +1639,8 @@ async def api_info(req: InfoRequest):
                         r = requests.get(
                             f"https://www.youtube.com/watch?v={vid_id}",
                             headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
-                            timeout=2.5
+                            timeout=2.5,
+                            proxies=requests_proxies(),
                         )
                         if r.status_code == 200:
                             m_len = re.search(r'\"lengthSeconds\":\"(\d+)\"', r.text)
@@ -1776,7 +1791,7 @@ async def api_check_transcript(url: str = Query(...)):
         def _check_api():
             try:
                 from youtube_transcript_api import YouTubeTranscriptApi
-                api = YouTubeTranscriptApi()
+                api = YouTubeTranscriptApi(**caption_api_options())
                 t_list = api.list(vid)
                 has_any = len(list(t_list)) > 0
                 return (
@@ -3738,6 +3753,7 @@ class SettingsUpdateRequest(BaseModel):
     elevenlabs_api_key: Optional[str] = None
     storage_dir: Optional[str] = None
     migrate_files: Optional[bool] = False
+    network_proxy: Optional[str] = None
 
     @field_validator("openai_api_key", "gemini_api_key", "groq_api_key", "elevenlabs_api_key")
     @classmethod
@@ -3817,6 +3833,7 @@ async def api_get_settings():
         "has_elevenlabs_api_key": bool(elevenlabs_key.strip()),
         "elevenlabs_model": elevenlabs_stt_model(),
         "storage_dir": curr_storage,
+        "network_proxy": mask_proxy_url(network_proxy()),
         "status": {
             "ffmpeg": has_ffmpeg,
             "ytdlp": ytdlp_ver,
@@ -3896,6 +3913,18 @@ async def api_save_settings(req: SettingsUpdateRequest):
     ):
         if value and value.strip() != _mask_key(os.getenv(env_key, "")):
             updates[env_key] = value.strip()
+
+    if req.network_proxy is not None and req.network_proxy.strip() != mask_proxy_url(network_proxy()):
+        proxy = normalize_proxy_url(req.network_proxy)
+        if proxy is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Proxy must look like http://host:port or socks5://user:pass@host:port",
+            )
+        if f":{PROXY_PASSWORD_MASK}@" in proxy:
+            # The masked URL was edited; saving it would replace the password with asterisks.
+            raise HTTPException(status_code=400, detail="Type the proxy password again to change the proxy")
+        updates["LUNA_PROXY"] = proxy
 
     migrated_info = None
     if req.storage_dir is not None and req.storage_dir.strip():

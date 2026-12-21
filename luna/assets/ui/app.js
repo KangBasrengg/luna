@@ -7043,6 +7043,27 @@ function captureSettingsSnapshot() {
   el.addEventListener('change', syncSettingsDirtyState);
 });
 
+async function saveNetworkProxy() {
+  const input = document.getElementById('inputNetworkProxy');
+  if (!input) return;
+  const value = input.value.trim();
+  try {
+    const res = await fetch('/api/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ network_proxy: value })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || 'Could not save proxy');
+    // Show the masked URL again instead of leaving the typed password on screen.
+    const saved = await fetch('/api/settings').then((r) => r.json()).catch(() => null);
+    if (saved) input.value = saved.network_proxy || '';
+    showToast(value ? 'Proxy saved. New downloads use it.' : 'Proxy removed. Downloads connect directly.');
+  } catch (err) {
+    showToast(err.message || 'Could not save proxy', true);
+  }
+}
+
 async function loadSettingsData() {
   try {
     const res = await fetch('/api/settings');
@@ -7076,6 +7097,8 @@ async function loadSettingsData() {
       const el = document.getElementById(id);
       if (el && value !== undefined) el.value = value;
     }
+    const proxyInput = document.getElementById('inputNetworkProxy');
+    if (proxyInput) proxyInput.value = data.network_proxy || '';
     // The dropdowns render from their hidden input values.
     syncFreeFastModeUI();
     updateAiOptionsButtonsUI();

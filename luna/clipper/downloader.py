@@ -20,7 +20,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from ..cookies import run_ydl_with_cookie_fallback, youtube_cookie_file
-from .config import ROOT_DIR, local_output_dir
+from .config import ROOT_DIR, is_socks_proxy, local_output_dir
 from .fast_http import create_youtube_dl
 
 SHARED_VIDEO_CACHE_MAX_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB
@@ -872,6 +872,10 @@ def download_clip_sections(
     vid = _extract_youtube_video_id(video_url) or "video"
     total_sections = len(merged)
     is_http_url = str(video_url or "").strip().lower().startswith(("http://", "https://"))
+    if is_http_url and is_socks_proxy():
+        # ffmpeg cuts the sections and has no SOCKS support, so it would bypass the proxy.
+        # The caller falls back to downloading the whole video.
+        raise RuntimeError("section downloads do not work through a SOCKS proxy")
 
     base_opts: Dict = {
         "format": _format_for(fmt),

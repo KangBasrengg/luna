@@ -3,7 +3,8 @@
 # THIRD_PARTY_NOTICES.md for the upstream notice.
 
 import os
-from typing import Optional
+from typing import Dict, Optional
+from urllib.parse import urlsplit, urlunsplit
 
 from dotenv import load_dotenv
 
@@ -285,3 +286,54 @@ def llm_min_interval_s() -> float:
         return max(0.0, float(raw))
     except ValueError:
         return 0.0
+
+
+# Optional proxy for everything Luna fetches from the video platforms. Calls to AI
+# providers do not use it.
+_SUPPORTED_PROXY_SCHEMES = ("http", "https", "socks4", "socks4a", "socks5", "socks5h")
+PROXY_PASSWORD_MASK = "****"
+
+
+def normalize_proxy_url(value: Optional[str]) -> Optional[str]:
+    """Return a cleaned proxy URL, "" to clear it, or None when the value is not a usable proxy."""
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    if len(raw) > 512 or any(ch.isspace() for ch in raw):
+        return None
+    try:
+        parts = urlsplit(raw)
+        parts.port  # raises ValueError when the port is not a number in range
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in _SUPPORTED_PROXY_SCHEMES or not parts.hostname:
+        return None
+    return raw
+
+
+def network_proxy() -> str:
+    """Proxy URL from LUNA_PROXY, or "" for a direct connection."""
+    return normalize_proxy_url(os.getenv("LUNA_PROXY", "")) or ""
+
+
+def requests_proxies() -> Optional[Dict[str, str]]:
+    """The proxy as a ``proxies=`` argument for requests, or None for a direct connection."""
+    proxy = network_proxy()
+    return {"http": proxy, "https": proxy} if proxy else None
+
+
+def is_socks_proxy() -> bool:
+    return network_proxy().lower().startswith("socks")
+
+
+def mask_proxy_url(value: str) -> str:
+    """Hide a proxy password before the URL is shown in the UI."""
+    raw = str(value or "").strip()
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return ""
+    if not parts.password:
+        return raw
+    host = parts.netloc.rpartition("@")[2]
+    return urlunsplit(parts._replace(netloc=f"{parts.username or ''}:{PROXY_PASSWORD_MASK}@{host}"))
