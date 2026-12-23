@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 
 import luna.app as app_module
 from luna import storage_manager
-from luna.clipper import downloader, pipeline
+from luna.clipper import downloader, pipeline, transcriber
 
 KICK_ID = "01a0251f-ef48-702d-9289-d66922da0e84"
 KICK_URL = f"https://kick.com/xqc/videos/{KICK_ID}"
@@ -68,6 +68,25 @@ class TestKickLinks(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 downloader.download_audio_only(KICK_URL, out_dir=tmp)
         self.assertEqual(make.call_args.args[0]["format"], "bestaudio/worst")
+
+    def test_mp3_uses_the_smallest_variant_only_for_kick(self):
+        for url, expected in ((KICK_URL, "bestaudio/worst"),
+                              (YT_URL, "bestaudio[format_note*=original]/bestaudio/ba*/best")):
+            with tempfile.TemporaryDirectory() as tmp, patch.object(app_module, "create_youtube_dl") as make:
+                make.return_value.__enter__.return_value.extract_info.side_effect = RuntimeError("stop")
+                with self.assertRaises(RuntimeError):
+                    app_module.download_mp3(url, tmp)
+            self.assertEqual(make.call_args.args[0]["format"], expected)
+
+    def test_section_files_are_named_after_the_vod(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(downloader, "create_youtube_dl") as make:
+            ydl = make.return_value.__enter__.return_value
+            ydl.extract_info.side_effect = RuntimeError("stop")
+            ydl.download.side_effect = RuntimeError("stop")
+            with self.assertRaises(RuntimeError):
+                downloader.download_clip_sections(KICK_URL, [(0, 5)], out_dir=tmp)
+        names = [str(c.args[0].get("outtmpl", "")) for c in make.call_args_list]
+        self.assertTrue(any(f"section_{KICK_ID}_" in name for name in names), names)
 
 
 class _PipelineCase(unittest.TestCase):
@@ -142,6 +161,19 @@ class TestSharedCache(_PipelineCase):
             self.assertEqual(downloader.download_audio_only(YT_URL, out_dir=self.cache), path)
         make.assert_not_called()
         self.assertGreater(os.path.getmtime(path), 1)  # kept from being evicted first
+
+    def test_reusing_audio_keeps_its_transcript_fresh(self):
+        path = self._touch("source_abcdefghijk_audio.m4a")
+        env = {"LOCAL_TRANSCRIBE_PROVIDER": "whisper", "LOCAL_OUTPUT_DIR": os.path.dirname(self.cache)}
+        with patch.dict(os.environ, env):
+            srt = transcriber._transcript_cache_path(path, "whisper", None)
+            srt.write_text("1\n00:00:00,000 --> 00:00:02,000\nhalo semua\n", encoding="utf-8")
+            os.utime(path, (1, 1))
+            os.utime(srt, (2, 2))
+            downloader.download_audio_only(YT_URL, out_dir=self.cache)
+            with patch.object(transcriber, "_transcribe_local_whisper", side_effect=AssertionError("ran again")):
+                result = transcriber.transcribe_local(path)
+        self.assertEqual(result["segments"][0]["text"], "halo semua")
 
     def test_cached_full_video_skips_section_downloads(self):
         self._touch("source_abcdefghijk_1080p.mp4")

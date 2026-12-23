@@ -93,6 +93,7 @@ from .clipper.downloader import (
     YTDLP_DOWNLOAD_TUNING,
     ActiveLivestreamError,
     create_youtube_dl,
+    is_kick_url,
     prune_video_cache,
     reject_active_livestream_filter,
     source_cache_id,
@@ -1094,8 +1095,12 @@ def download_mp3(
     postprocessor_hook: Optional[Callable] = None,
     meta_out: Optional[Dict[str, Any]] = None,
 ) -> str:
+    audio_fmt = "bestaudio[format_note*=original]/bestaudio/ba*/best"
+    if is_kick_url(url):
+        # Every Kick variant carries video, so take the smallest one instead of the full HD stream.
+        audio_fmt = "bestaudio/worst"
     base_opts = {
-        "format": "bestaudio[format_note*=original]/bestaudio/ba*/best",
+        "format": audio_fmt,
         "outtmpl": os.path.join(output_dir, "audio.%(ext)s"),
         "noplaylist": True,
         "match_filter": reject_active_livestream_filter,

@@ -699,6 +699,7 @@ def download_audio_only(
                     os.utime(cand, None)  # the shared cache evicts the oldest files first
                 except OSError:
                     pass
+                _touch_cached_transcript_sidecars(out_dir, cand)
                 print(f"[download/audio] reusing cached audio: {cand}", flush=True)
                 return cand
         cached_vid = _existing_download(out_dir, video_id, "360")
@@ -895,7 +896,7 @@ def download_clip_sections(
     if cancel_event is not None and cancel_event.is_set():
         raise RuntimeError("CANCELLED_BY_USER")
 
-    vid = _extract_youtube_video_id(video_url) or "video"
+    vid = source_cache_id(video_url) or "video"
     total_sections = len(merged)
     is_http_url = str(video_url or "").strip().lower().startswith(("http://", "https://"))
     if is_http_url and is_socks_proxy():
