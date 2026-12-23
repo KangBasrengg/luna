@@ -74,11 +74,13 @@ from .clipper.config import (
     elevenlabs_stt_model,
     free_fast_mode,
     llm_provider,
+    local_whisper_device,
     nav_layout,
     normalize_clip_language,
     normalize_nav_layout,
     normalize_studio_background,
     normalize_ui_theme,
+    normalize_whisper_device,
     openai_base_url,
     openai_model,
     studio_background,
@@ -2468,6 +2470,11 @@ def _worker_process(job_id: str, req: ProcessRequest):
                     jobs[job_id]["download_speed"] = ""
                     jobs[job_id]["download_eta"] = ""
                     jobs[job_id]["stage_detail"] = "Extracting and transcribing audio..."
+                elif stage == "reading_stream_signals":
+                    _set_progress(65.0)
+                    jobs[job_id]["download_speed"] = ""
+                    jobs[job_id]["download_eta"] = ""
+                    jobs[job_id]["stage_detail"] = "Reading the chat replay and donation alerts..."
                 elif stage in ("ranking_highlights", "detecting_highlights"):
                     _set_progress(65.0)
                     jobs[job_id]["step_progress"] = 0.0
@@ -3768,6 +3775,7 @@ class SettingsUpdateRequest(BaseModel):
     fast_partial_default: Optional[bool] = None
     llm_provider: Optional[str] = None
     transcribe_provider: Optional[str] = None
+    whisper_device: Optional[str] = None
     clip_language: Optional[str] = None
     studio_background: Optional[str] = None
     nav_layout: Optional[str] = None
@@ -3840,6 +3848,7 @@ async def api_get_settings():
         "fast_partial_default": default_fast_partial(),
         "llm_provider": os.getenv("LLM_PROVIDER", "").strip().lower(),
         "transcribe_provider": transcribe_provider(),
+        "whisper_device": local_whisper_device(),
         "clip_language": clip_language(),
         "studio_background": studio_background(),
         "nav_layout": nav_layout(),
@@ -3901,6 +3910,11 @@ async def api_save_settings(req: SettingsUpdateRequest):
         next_fp = updates.get("FAST_PARTIAL_DEFAULT", "1" if default_fast_partial() else "0")
         if next_llm != "local" or next_tx != "youtube" or next_fp != "1":
             updates["FREE_FAST_MODE"] = "0"
+    if req.whisper_device is not None:
+        device = normalize_whisper_device(req.whisper_device)
+        if not device:
+            raise HTTPException(status_code=400, detail="Unknown Local Whisper device; use auto, cpu or cuda")
+        updates["LOCAL_WHISPER_DEVICE"] = device
     if req.clip_language is not None:
         normalized_lang = normalize_clip_language(req.clip_language)
         if not normalized_lang:

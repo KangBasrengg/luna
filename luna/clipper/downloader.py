@@ -404,6 +404,11 @@ def _populate_download_info(info: Dict) -> Dict:
         "chapters": _extract_chapters(info),
         "categories": [str(c).strip() for c in (info.get("categories") or [])[:5] if str(c).strip()],
         "subtitle_tracks": _extract_subtitle_tracks(info),
+        # Stream signals need to know whether this was a livestream and, for Kick, which
+        # channel and start time to ask the chat history for.
+        "live_status": str(info.get("live_status") or ("was_live" if info.get("was_live") else "")),
+        "channel_id": str(info.get("channel_id") or ""),
+        "timestamp": info.get("timestamp") or info.get("release_timestamp") or 0,
     }
     with _LAST_DOWNLOAD_INFO_LOCK:
         _LAST_DOWNLOAD_INFO = populated

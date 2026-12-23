@@ -163,8 +163,9 @@ You can also update from a terminal by re-running the install command above, or 
 | Manual Video Trimmer | None | Cuts exact timestamp ranges (`1-20` segments) without AI |
 | Workspace | None | Organizes, previews, searches, bulk-selects, renames, and manages local downloads and clips |
 | Interface & Settings | None | Full Light and Dark themes, Side Navigation (default drawer with Recent Workspaces) or Top Pill Bar, 6-tab Settings modal with interactive Media Storage donut breakdown, and Dark Studio background presets (`Default Dark` + static/motion presets) |
-| Local Whisper transcription | None for transcription | Install `requirements-whisper.txt` and set `LOCAL_TRANSCRIBE_PROVIDER=whisper` |
+| Local Whisper transcription | None for transcription | Install `requirements-whisper.txt` and set `LOCAL_TRANSCRIBE_PROVIDER=whisper`. Choose Auto, CPU or GPU (CUDA) in **Settings > AI Providers > Local Whisper device** |
 | Kick clips and VODs | None for download | Paste a Kick link in Studio to save a clip or VOD as MP4 or MP3, or a `kick.com/<channel>/videos/<id>` link in AI Clipper to cut it into short clips. Kick has no captions, so AI Clipper needs a speech-to-text provider or local Whisper. If your ISP blocks Kick, set a network proxy or use a VPN |
+| Livestream signals | None | For finished YouTube streams and Kick VODs, AI clips also use the chat replay (spikes, laughter, superchats, donation bots) and donations read out loud. Regular uploads are not affected. Install `requirements-signals.txt` to also read on-screen donation alerts, or set `LUNA_STREAM_SIGNALS=off` to disable |
 | Network proxy | None | Optional. Set an `http://`, `https://` or `socks5h://` proxy in **Settings > Media Storage > Network Proxy** (`LUNA_PROXY`) when your ISP blocks a site. It covers downloads, captions and previews, not AI provider calls. SOCKS proxies download the whole video instead of Fast Partial sections |
 | Cookies for restricted videos | None | Optional upload in Settings for age- or login-gated sources (`cookies.txt`) |
 

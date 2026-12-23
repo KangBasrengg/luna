@@ -141,8 +141,17 @@ def resolve_local_whisper_model(duration_s: Optional[float] = None, device: str 
     return "base"
 
 
+SUPPORTED_WHISPER_DEVICES = ("auto", "cpu", "cuda")
+
+
+def normalize_whisper_device(value: Optional[str]) -> Optional[str]:
+    """Return canonical Local Whisper device ('auto', 'cpu' or 'cuda'), or None when invalid."""
+    raw = str(value or "").strip().lower()
+    return raw if raw in SUPPORTED_WHISPER_DEVICES else None
+
+
 def local_whisper_device() -> str:
-    return os.getenv("LOCAL_WHISPER_DEVICE", "").strip() or "auto"  # auto / cpu / cuda
+    return normalize_whisper_device(os.getenv("LOCAL_WHISPER_DEVICE")) or "auto"
 
 
 def local_output_dir() -> str:
@@ -341,3 +350,17 @@ def mask_proxy_url(value: str) -> str:
         return raw
     host = parts.netloc.rpartition("@")[2]
     return urlunsplit(parts._replace(netloc=f"{parts.username or ''}:{PROXY_PASSWORD_MASK}@{host}"))
+
+
+def _env_enabled(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() not in ("0", "off", "false", "no")
+
+
+def stream_signals_enabled() -> bool:
+    """Chat replay and donation signals for finished livestreams (LUNA_STREAM_SIGNALS=off disables them)."""
+    return _env_enabled("LUNA_STREAM_SIGNALS")
+
+
+def mediashare_ocr_enabled() -> bool:
+    """Read on-screen alerts when RapidOCR is installed (LUNA_MEDIASHARE_OCR=off disables it)."""
+    return _env_enabled("LUNA_MEDIASHARE_OCR")

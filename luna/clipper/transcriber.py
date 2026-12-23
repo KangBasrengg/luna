@@ -464,8 +464,17 @@ def _cuda_usable() -> bool:
 
 def _resolve_device() -> str:
     configured = local_whisper_device()
-    if configured != "auto":
-        return configured
+    if configured == "cpu":
+        return "cpu"
+    if configured == "cuda":
+        if not _cuda_usable():
+            raise RuntimeError(
+                "Local Whisper device is set to GPU (CUDA) only, but no usable NVIDIA GPU was found. "
+                "Install the CUDA libraries inside Luna's .venv:\n"
+                "    uv pip install --python .venv/bin/python nvidia-cublas-cu12 \"nvidia-cudnn-cu12==9.*\"\n"
+                "or choose Auto or CPU only in Settings > AI Providers."
+            )
+        return "cuda"
     # faster-whisper runs on CTranslate2, so ask it rather than torch, which Luna does not install.
     return "cuda" if _cuda_usable() else "cpu"
 
@@ -1791,6 +1800,44 @@ def _transcribe_local_whisper(
         return _run_whisper(WhisperModel, media_path, "cpu", language, cancel_event)
 
 
+LANGUAGE_SAMPLE_SECONDS = 30  # Whisper reads the language from one 30-second piece
+LANGUAGE_SAMPLE_COUNT = 5
+LANGUAGE_LOCK_MIN_PROBABILITY = 0.4
+
+
+def _detect_spoken_language(model, audio_path: str) -> Optional[Tuple[str, float]]:
+    """Language and mean probability over several pieces of the speech in this audio.
+
+    faster-whisper only looks at the first 30 seconds. On a stream that is often music, alerts
+    or silence, so it guesses at random, and the guess is then used for the whole video.
+    Returns ("", 0.0) when there is no speech, or None when the check could not run.
+    """
+    try:
+        import numpy as np
+        from faster_whisper.audio import decode_audio  # type: ignore
+        from faster_whisper.vad import get_speech_timestamps  # type: ignore
+
+        audio = decode_audio(audio_path)
+        spoken = [audio[c["start"]:c["end"]] for c in get_speech_timestamps(audio)]
+        if not spoken:
+            return "", 0.0
+        speech = np.concatenate(spoken)
+        size = LANGUAGE_SAMPLE_SECONDS * 16000
+        # The last piece may be too short to tell a language from, so use it only when it is all there is.
+        starts = list(range(0, max(1, len(speech) - size + 1), size))
+        count = min(LANGUAGE_SAMPLE_COUNT, len(starts))
+        picked = [starts[i * (len(starts) - 1) // max(1, count - 1)] for i in range(count)]
+        totals: Dict[str, float] = {}
+        for start in picked:
+            for lang, prob in model.detect_language(audio=speech[start:start + size])[2]:
+                totals[lang] = totals.get(lang, 0.0) + float(prob)
+        best = max(totals, key=lambda lang: totals[lang])
+        return best, totals[best] / count
+    except Exception as e:
+        print(f"[transcribe/local] language check skipped ({e})", flush=True)
+        return None
+
+
 def _run_whisper(
     whisper_model_cls,
     media_path: str,
@@ -1840,7 +1887,13 @@ def _run_whisper(
                     ],
                     cancel_event=cancel_event,
                 )
-            segments_iter, info = model.transcribe(audio=audio, **transcribe_kwargs)
+            window_kwargs = dict(transcribe_kwargs)
+            detected = None
+            if transcribe_kwargs.get("language") is None:
+                detected = _detect_spoken_language(model, audio)
+                if detected and detected[0]:
+                    window_kwargs["language"] = detected[0]
+            segments_iter, info = model.transcribe(audio=audio, **window_kwargs)
             window_dur = float(getattr(info, "duration", 0.0) or 0.0)
             total_dur = total_dur or window_dur
             chunk_segs = 0
@@ -1866,12 +1919,17 @@ def _run_whisper(
                 })
                 chunk_segs += 1
             if transcribe_kwargs.get("language") is None:
-                det_lang = str(getattr(info, "language", "") or "").strip()
-                try:
-                    det_prob = float(getattr(info, "language_probability", 1.0) or 0.0)
-                except (TypeError, ValueError):
-                    det_prob = 0.0
-                if det_lang and (chunk_segs > 0 or det_prob >= 0.4):
+                if detected is not None:
+                    det_lang, det_prob = detected
+                    lock = det_prob >= LANGUAGE_LOCK_MIN_PROBABILITY
+                else:
+                    det_lang = str(getattr(info, "language", "") or "").strip()
+                    try:
+                        det_prob = float(getattr(info, "language_probability", 1.0) or 0.0)
+                    except (TypeError, ValueError):
+                        det_prob = 0.0
+                    lock = chunk_segs > 0 or det_prob >= LANGUAGE_LOCK_MIN_PROBABILITY
+                if det_lang and lock:
                     transcribe_kwargs["language"] = det_lang
                     if len(windows) > 1:
                         print(
