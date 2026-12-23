@@ -308,6 +308,10 @@ def normalize_proxy_url(value: Optional[str]) -> Optional[str]:
         return None
     if parts.scheme.lower() not in _SUPPORTED_PROXY_SCHEMES or not parts.hostname:
         return None
+    if parts.scheme.lower() == "socks5":
+        # requests resolves names locally for socks5://, which fails when the ISP blocks by DNS.
+        # yt-dlp already treats it as socks5h://, so do the same everywhere.
+        return "socks5h" + raw[len("socks5"):]
     return raw
 
 

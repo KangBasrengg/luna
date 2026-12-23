@@ -13,7 +13,7 @@ from luna.clipper.fast_http import caption_api_options, create_youtube_dl
 from luna.clipper.transcriber import _fetch_subtitle_url_with_backoff
 
 HTTP_PROXY = "http://me:secret@127.0.0.1:8080"
-SOCKS_PROXY = "socks5://127.0.0.1:1080"
+SOCKS_PROXY = "socks5h://127.0.0.1:1080"
 
 
 def _proxy(value):
@@ -26,6 +26,12 @@ class TestProxyConfig(unittest.TestCase):
         self.assertEqual(config.normalize_proxy_url(""), "")
         for bad in ("ftp://x", "not a proxy", "127.0.0.1:8080", "http://", "http://h:99999", "http://h:x", "http://a\nb"):
             self.assertIsNone(config.normalize_proxy_url(bad), bad)
+
+    def test_socks5_resolves_names_through_the_proxy(self):
+        for url in ("socks5://127.0.0.1:1080", "SOCKS5://127.0.0.1:1080"):
+            self.assertEqual(config.normalize_proxy_url(url), SOCKS_PROXY)
+        with _proxy("socks5://me:pw@127.0.0.1:1080"):
+            self.assertEqual(config.requests_proxies()["https"], "socks5h://me:pw@127.0.0.1:1080")
 
     def test_mask_hides_only_the_password(self):
         self.assertEqual(config.mask_proxy_url(HTTP_PROXY), "http://me:****@127.0.0.1:8080")

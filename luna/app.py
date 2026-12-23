@@ -3946,7 +3946,7 @@ async def api_save_settings(req: SettingsUpdateRequest):
         if proxy is None:
             raise HTTPException(
                 status_code=400,
-                detail="Proxy must look like http://host:port or socks5://user:pass@host:port",
+                detail="Proxy must look like http://host:port or socks5h://user:pass@host:port",
             )
         if f":{PROXY_PASSWORD_MASK}@" in proxy:
             # The masked URL was edited; saving it would replace the password with asterisks.
